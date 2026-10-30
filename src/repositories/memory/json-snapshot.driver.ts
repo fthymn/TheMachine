@@ -87,6 +87,7 @@ interface SerializedDataset {
   teams: unknown[];
   roomMeta: unknown[];
   messages: Array<[string, unknown[]]>;
+  vectors?: unknown[];
 }
 
 function serialize(dataset: MemoryDataset): SerializedDataset {
@@ -96,6 +97,7 @@ function serialize(dataset: MemoryDataset): SerializedDataset {
     teams: [...dataset.teams.values()],
     roomMeta: [...dataset.roomMeta.values()],
     messages: [...dataset.messages.entries()],
+    vectors: dataset.vectors,
   };
 }
 
@@ -110,6 +112,7 @@ function deserialize(raw: SerializedDataset): MemoryDataset {
   for (const [projectId, log] of raw.messages ?? []) {
     dataset.messages.set(projectId, log as never);
   }
+  dataset.vectors = raw.vectors ?? [];
   return dataset;
 }
 

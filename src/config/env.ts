@@ -65,6 +65,20 @@ export const env = {
     maxToolIterations: int('MAX_TOOL_ITERATIONS', 5),
   },
 
+  /** Long-term vector memory. */
+  memory: {
+    enabled: str('MEMORY_ENABLED', 'true') !== 'false',
+    /** Local embeddings keep a room's entire history off third-party servers. */
+    embeddingModel: str('EMBEDDING_MODEL', 'nomic-embed-text'),
+    /** Which runtime compresses exchanges into durable notes. */
+    summarizerProvider: str('MEMORY_SUMMARIZER_PROVIDER', 'ollama'),
+    summarizerModel: str('MEMORY_SUMMARIZER_MODEL', 'llama3.2'),
+    recallLimit: int('MEMORY_RECALL_LIMIT', 4),
+    /** Below this similarity a "nearest" neighbour is just noise. */
+    minScore: Number(str('MEMORY_MIN_SCORE', '0.35')),
+    timeoutMs: int('MEMORY_TIMEOUT_MS', 15_000),
+  },
+
   /** Model Context Protocol servers. */
   mcp: {
     /** JSON file using the same `mcpServers` shape other MCP hosts use. */

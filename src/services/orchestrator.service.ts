@@ -10,6 +10,7 @@ import {
   ToolResult,
 } from '../runtime/runtime.types';
 import { toolRegistry } from '../tools/tool.registry';
+import { memoryService } from '../memory/memory.service';
 import { AppError, ValidationError } from '../utils/app-error';
 import { buildTranscript, extractMentions } from '../utils/transcript';
 import { projectService } from './project.service';
@@ -133,13 +134,26 @@ export class OrchestratorService {
 
     // 3. Give each speaker the floor, sequentially — the transcript each
     //    agent sees must include what the previous agent just said.
+    // Recalled once per dispatch, not per agent: every speaker is
+    // answering the same inbound message, so the relevant memory is the
+    // same and re-embedding the query per agent buys nothing.
+    const memory = await memoryService.recallBlock(projectId, input.content);
+
     const turns: TurnOutcome[] = [];
     for (const agent of speakers) {
-      turns.push(await this.takeTurn(projectId, agent, roster));
+      turns.push(await this.takeTurn(projectId, agent, roster, memory));
     }
 
     const meta = await projectService.setActiveSpeaker(projectId, null);
     roomEvents.publish({ type: 'room.updated', projectId, meta });
+
+    // Summarize into long-term memory *after* the answer is ready. The
+    // operator should not wait on a note being written for a reply they
+    // already have.
+    memoryService.rememberInBackground(projectId, [
+      inbound,
+      ...turns.flatMap((t) => (t.message ? [t.message] : [])),
+    ]);
 
     return {
       projectId,
@@ -157,6 +171,7 @@ export class OrchestratorService {
     projectId: EntityId,
     agent: Agent,
     roster: Agent[],
+    memory: string,
   ): Promise<TurnOutcome> {
     await projectService.setActiveSpeaker(projectId, agent.id);
     roomEvents.publish({
@@ -184,6 +199,7 @@ export class OrchestratorService {
         agent,
         messages,
         traces,
+        memory,
       );
 
       if (!result.content) {
@@ -253,8 +269,9 @@ export class OrchestratorService {
     agent: Agent,
     messages: RuntimeMessage[],
     traces: ToolTrace[],
+    memory: string,
   ): Promise<{ result: CompletionResult; latencyMs: number }> {
-    const systemPrompt = this.composeSystemPrompt(agent);
+    const systemPrompt = this.composeSystemPrompt(agent, memory);
     const startedAt = Date.now();
 
     const working = [...messages];
@@ -351,7 +368,7 @@ export class OrchestratorService {
    * and how to behave in a shared channel. The persona stays the agent's
    * own; this only adds the stage directions.
    */
-  private composeSystemPrompt(agent: Agent): string {
+  private composeSystemPrompt(agent: Agent, memory = ''): string {
     const lines = [
       agent.backstory,
       '',
@@ -370,6 +387,8 @@ export class OrchestratorService {
         'or changed — teammates see your message, not your tool calls.',
       );
     }
+
+    if (memory) lines.push('', memory);
 
     return lines.join('\n');
   }

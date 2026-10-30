@@ -18,6 +18,8 @@ import {
  * object so a snapshot driver can serialize it wholesale.
  */
 export interface MemoryDataset {
+  /** Long-term vector memory records, persisted with everything else. */
+  vectors: unknown[];
   agents: Map<EntityId, Agent>;
   projects: Map<EntityId, Project>;
   teams: Map<EntityId, Team>;
@@ -33,6 +35,7 @@ export function emptyDataset(): MemoryDataset {
     teams: new Map(),
     roomMeta: new Map(),
     messages: new Map(),
+    vectors: [],
   };
 }
 

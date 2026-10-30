@@ -9,6 +9,8 @@ import {
   emptyDataset,
 } from './memory/memory.repositories';
 import { JsonSnapshotDriver } from './memory/json-snapshot.driver';
+import { vectorStore } from '../memory/memory.store';
+import { MemoryRecord } from '../memory/vector.types';
 
 /**
  * repositories/index.ts
@@ -45,7 +47,14 @@ export async function initPersistence(): Promise<void> {
     console.log('[Persistence] memory driver — state is not durable');
   }
 
-  const onChange = (): void => snapshot?.scheduleFlush(dataset);
+  // The vector store keeps its own in-process index; the dataset is
+  // where it is serialized from and restored into.
+  vectorStore.import((dataset.vectors ?? []) as MemoryRecord[]);
+
+  const onChange = (): void => {
+    dataset.vectors = vectorStore.export();
+    snapshot?.scheduleFlush(dataset);
+  };
 
   container = {
     agents: new MemoryAgentRepository(dataset.agents, onChange),
@@ -62,13 +71,24 @@ export function hasExistingData(): boolean {
 
 /** Flushes pending writes. Call on SIGINT/SIGTERM. */
 export async function shutdownPersistence(): Promise<void> {
+  dataset.vectors = vectorStore.export();
   await snapshot?.flush(dataset);
+}
+
+/**
+ * Memory records are written outside the repository mutation path, so
+ * they would otherwise only reach disk when something else changed.
+ */
+export function persistMemory(): void {
+  dataset.vectors = vectorStore.export();
+  snapshot?.scheduleFlush(dataset);
 }
 
 /** Test hook: wipes state and reinstalls a pure in-memory container. */
 export function resetPersistenceForTests(): void {
   dataset = emptyDataset();
   snapshot = null;
+  vectorStore.import([]);
   const noop = (): void => {};
   container = {
     agents: new MemoryAgentRepository(dataset.agents, noop),

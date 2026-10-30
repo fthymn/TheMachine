@@ -2,6 +2,7 @@ import { toolRegistry } from './tool.registry';
 import { createVaultTools } from '../vault/vault.tools';
 import { vaultProvider } from '../vault/vault.provider';
 import { mcpManager } from '../mcp/mcp.manager';
+import { createMemoryTools } from '../memory/memory.tools';
 
 /**
  * Installs every capability agents can reach.
@@ -14,6 +15,7 @@ import { mcpManager } from '../mcp/mcp.manager';
  */
 export async function bootstrapTools(): Promise<void> {
   toolRegistry.registerAll(createVaultTools((projectId) => vaultProvider.forProject(projectId)));
+  toolRegistry.registerAll(createMemoryTools());
   await mcpManager.connectAll();
   console.log(`[Tools] ${toolRegistry.size} tool(s) available`);
 }

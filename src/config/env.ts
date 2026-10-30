@@ -42,6 +42,15 @@ export const env = {
     },
   },
 
+  /** Persistence driver selection. */
+  storage: {
+    /** 'memory' = volatile; 'file' = JSON snapshot on disk. */
+    driver: (str('STORAGE_DRIVER', 'file') === 'memory' ? 'memory' : 'file') as
+      | 'memory'
+      | 'file',
+    snapshotPath: str('STORAGE_SNAPSHOT_PATH', './.data/the-machine.json'),
+  },
+
   /** Orchestration tuning. */
   orchestration: {
     /** Max agent replies produced by a single dispatch cycle (loop guard). */

@@ -4,7 +4,7 @@ API-first, modular TypeScript backend where multiple AI agents collaborate in a 
 voice/text room to run autonomous projects.
 
 **Sprint 1:** project skeleton, DB-agnostic domain models, in-memory services, mobile-ready REST API, seed data. ✅
-**Sprint 2 (phase 1):** provider adapters behind `IAgentRuntime`, in-room message routing and turn-taking. ✅
+**Sprint 2:** provider adapters behind `IAgentRuntime`, in-room routing and turn-taking, repository-pattern persistence. ✅
 
 ## Quick Start
 
@@ -33,6 +33,12 @@ the-machine/
     ├── app.ts                     # Express app factory (testable, no port binding)
     ├── config/
     │   └── env.ts                 # Typed env access — the only reader of process.env
+    ├── repositories/              # Persistence seam (Sprint 2)
+    │   ├── repository.types.ts    #   IAgentRepository, IRoomRepository, … (all async)
+    │   ├── index.ts               #   Composition root — the one file a DB swap touches
+    │   └── memory/
+    │       ├── memory.repositories.ts  # Map-backed driver, clone-on-read
+    │       └── json-snapshot.driver.ts # Debounced, atomic JSON durability
     ├── models/                    # DB-agnostic domain types
     │   ├── common.types.ts        #   BaseEntity, EntityId, AgentProvider, ApiResponse<T>
     │   ├── agent.model.ts         #   Agent + DTOs
@@ -64,8 +70,7 @@ the-machine/
     ├── middleware/
     │   └── error-handler.ts       #   404 + central AppError -> HTTP mapping
     ├── data/
-    │   ├── store.ts               #   In-memory Maps (single swap point for real DB)
-    │   └── seed.ts                #   Sample team: Opus / Sonnet / Gemini / GPT
+    │   └── seed.ts                #   Sample team: Opus / Sonnet / Gemini / GPT (idempotent)
     └── utils/
         ├── api-response.ts        #   sendSuccess / sendError envelope helpers
         ├── app-error.ts           #   AppError, NotFoundError, ValidationError
@@ -147,6 +152,20 @@ who spoke; `broadcast` polls every active agent once.
   `ApiResponse<T>` shape, simplifying the React Native client's fetch layer.
 - **App factory** — `createApp()` is import-safe for supertest integration tests.
 
+## Persistence
+
+State lives behind repository interfaces; services never learn the storage engine.
+Two drivers ship today:
+
+| `STORAGE_DRIVER` | Behaviour |
+|------------------|-----------|
+| `file` (default) | JSON snapshot at `STORAGE_SNAPSHOT_PATH`, restored at boot |
+| `memory`         | Volatile — wiped on every restart |
+
+Swapping in PostgreSQL or MongoDB means writing classes against
+`repository.types.ts` and building a different container in
+`repositories/index.ts`. Nothing else changes.
+
 ## Design Decisions (Sprint 2)
 
 - **`IAgentRuntime` is the only seam to the outside world** — the domain layer never
@@ -162,13 +181,29 @@ who spoke; `broadcast` polls every active agent once.
   interleave turns and corrupt ordering), a turn cap (agent-to-agent replies are the
   point of the platform and also how a token budget vanishes in ninety seconds), and
   isolated turn failures (an unreachable provider degrades to a failed turn, not a 500).
-- **Rotation reads the transcript, not `activeSpeakerId`** — that field is transient and
-  cleared after each dispatch, which would peg round-robin to the first agent forever.
+- **Rotation reads a durable `lastSpeakerId`** — not `activeSpeakerId` (transient, cleared
+  after each dispatch) and not the transcript. An agent whose provider is down never
+  writes a message, so a history-derived rotation hands it the floor forever; recording
+  who was *given* the floor lets the room route around a failing member.
+- **Every repository method is async, even in the Map driver** — a synchronous interface
+  would force an async refactor through every service, controller and test the day a real
+  database arrives. The conversion is cheapest while the surface is small.
+- **Messages are their own collection, not an embedded array** — appending to an embedded
+  array is a read-modify-write of the whole room document per utterance, and transcripts
+  grow without bound. `RoomMeta` is the row; `RoomState` is the composed read model with a
+  bounded message window.
+- **Clone on read** — the Map driver hands back `structuredClone`s so a caller cannot
+  mutate stored state by reference. It is the in-memory driver's one real hazard, and one
+  a real database gives you for free.
+- **A second driver validates the abstraction** — the JSON snapshot driver exists mostly so
+  the interfaces get exercised by genuinely async, genuinely failable I/O. An abstraction
+  with only one implementation has never actually been tested.
 
 ## Roadmap
 
-- **Sprint 2 — done:** provider adapters, runtime registry, in-room routing & turn-taking.
-- **Sprint 2 — remaining:** streaming (`IAgentRuntime.stream()`), persistence layer
-  (repository pattern behind `data/store.ts`), tool/function calling in the runtime contract.
+- **Sprint 2 — done:** provider adapters, runtime registry, in-room routing & turn-taking,
+  repository-pattern persistence with snapshot durability.
+- **Sprint 2 — remaining:** streaming (`IAgentRuntime.stream()`), tool/function calling in
+  the runtime contract, a real database driver.
 - **Sprint 3:** Obsidian MCP bridge, Ollama vector memory, LiveKit audio rooms,
   WebSocket state sync for mobile.

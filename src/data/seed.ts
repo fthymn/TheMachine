@@ -1,13 +1,21 @@
 import { agentService } from '../services/agent.service';
 import { projectService } from '../services/project.service';
 import { AgentProvider } from '../models';
+import { hasExistingData } from '../repositories';
 
 /**
  * Seeds an example project + team so the API is testable immediately
  * after boot. Runs only against the in-memory store (SPRINT 1).
  */
-export function seedDatabase(): void {
-  const architect = agentService.create({
+export async function seedDatabase(): Promise<void> {
+  // With a durable driver, re-seeding on every boot would duplicate the
+  // roster and pollute an in-progress session.
+  if (hasExistingData()) {
+    console.log('[Seed] Existing data restored — skipping seed');
+    return;
+  }
+
+  const architect = await agentService.create({
     name: 'Claude Opus',
     title: 'Software Architect',
     backstory:
@@ -19,7 +27,7 @@ export function seedDatabase(): void {
     isActive: true,
   });
 
-  const leadDev = agentService.create({
+  const leadDev = await agentService.create({
     name: 'Claude Sonnet',
     title: 'Lead Developer',
     backstory:
@@ -31,7 +39,7 @@ export function seedDatabase(): void {
     isActive: true,
   });
 
-  const qa = agentService.create({
+  const qa = await agentService.create({
     name: 'Gemini',
     title: 'QA Tester',
     backstory:
@@ -43,7 +51,7 @@ export function seedDatabase(): void {
     isActive: true,
   });
 
-  const pm = agentService.create({
+  const pm = await agentService.create({
     name: 'GPT',
     title: 'Product Manager',
     backstory:
@@ -55,18 +63,18 @@ export function seedDatabase(): void {
     isActive: true,
   });
 
-  const project = projectService.create({
+  const project = await projectService.create({
     name: 'The Machine — Genesis',
     description: 'Bootstrap project used to validate the multi-agent orchestration core.',
     obsidianVaultPath: '/vaults/the-machine',
   });
 
-  projectService.assignTeam(project.id, {
+  await projectService.assignTeam(project.id, {
     name: 'Core Build Squad',
     agentIds: [architect.id, leadDev.id, qa.id, pm.id],
   });
 
-  projectService.pushRoomMessage(project.id, {
+  await projectService.pushRoomMessage(project.id, {
     senderId: 'system',
     senderType: 'system',
     content: 'Room initialized. Team "Core Build Squad" is assembled and standing by.',

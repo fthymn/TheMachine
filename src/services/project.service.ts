@@ -1,5 +1,5 @@
 import { v4 as uuid } from 'uuid';
-import { store } from '../data/store';
+import { repos } from '../repositories';
 import {
   Project,
   CreateProjectDTO,
@@ -8,6 +8,7 @@ import {
   TeamWithAgents,
   CreateTeamDTO,
   RoomState,
+  RoomMeta,
   ROOM_HISTORY_LIMIT,
   RoomMessage,
   EntityId,
@@ -33,7 +34,7 @@ export class ProjectService {
   // Project CRUD
   // ------------------------------------------------------------------
 
-  create(dto: CreateProjectDTO): Project {
+  async create(dto: CreateProjectDTO): Promise<Project> {
     if (!dto.name?.trim()) throw new ValidationError('Project "name" is required');
 
     const now = new Date().toISOString();
@@ -47,38 +48,37 @@ export class ProjectService {
       updatedAt: now,
     };
 
-    store.projects.set(project.id, project);
-    this.initRoom(project.id);
-    return project;
+    const created = await repos().projects.create(project);
+    await this.initRoom(created.id);
+    return created;
   }
 
-  getById(id: EntityId): Project {
-    const project = store.projects.get(id);
+  async getById(id: EntityId): Promise<Project> {
+    const project = await repos().projects.findById(id);
     if (!project) throw new NotFoundError('Project', id);
     return project;
   }
 
-  getAll(): Project[] {
-    return [...store.projects.values()];
+  async getAll(): Promise<Project[]> {
+    return repos().projects.findAll();
   }
 
-  update(id: EntityId, dto: UpdateProjectDTO): Project {
-    const existing = this.getById(id);
+  async update(id: EntityId, dto: UpdateProjectDTO): Promise<Project> {
+    const existing = await this.getById(id);
     const updated: Project = {
       ...existing,
       ...dto,
       id: existing.id,
       updatedAt: new Date().toISOString(),
     };
-    store.projects.set(id, updated);
-    return updated;
+    return repos().projects.update(id, updated);
   }
 
-  delete(id: EntityId): void {
-    const project = this.getById(id);
-    if (project.teamId) store.teams.delete(project.teamId);
-    store.rooms.delete(id);
-    store.projects.delete(id);
+  async delete(id: EntityId): Promise<void> {
+    const project = await this.getById(id);
+    if (project.teamId) await repos().teams.delete(project.teamId);
+    await repos().rooms.deleteRoom(id);
+    await repos().projects.delete(id);
   }
 
   // ------------------------------------------------------------------
@@ -89,17 +89,17 @@ export class ProjectService {
    * Assigns a team of existing agents to a project.
    * Replaces the previous team if one was already assigned.
    */
-  assignTeam(projectId: EntityId, dto: CreateTeamDTO): TeamWithAgents {
-    const project = this.getById(projectId);
+  async assignTeam(projectId: EntityId, dto: CreateTeamDTO): Promise<TeamWithAgents> {
+    const project = await this.getById(projectId);
 
     if (!dto.agentIds?.length) {
       throw new ValidationError('"agentIds" must be a non-empty array');
     }
     // Fails fast with 404 if any id is unknown:
-    const agents = agentService.getManyByIds(dto.agentIds);
+    const agents = await agentService.getManyByIds(dto.agentIds);
 
     // Replace existing team (idempotent re-assignment).
-    if (project.teamId) store.teams.delete(project.teamId);
+    if (project.teamId) await repos().teams.delete(project.teamId);
 
     const now = new Date().toISOString();
     const team: Team = {
@@ -111,30 +111,32 @@ export class ProjectService {
       updatedAt: now,
     };
 
-    store.teams.set(team.id, team);
-    store.projects.set(projectId, { ...project, teamId: team.id, updatedAt: now });
+    await repos().teams.create(team);
+    await repos().projects.update(projectId, {
+      ...project,
+      teamId: team.id,
+      updatedAt: now,
+    });
 
     return this.hydrateTeam(team, agents);
   }
 
-  getTeam(projectId: EntityId): TeamWithAgents | null {
-    const project = this.getById(projectId);
-    if (!project.teamId) return null;
-
-    const team = store.teams.get(project.teamId);
+  async getTeam(projectId: EntityId): Promise<TeamWithAgents | null> {
+    const team = await repos().teams.findByProjectId(projectId);
     if (!team) return null;
-
-    return this.hydrateTeam(team, agentService.getManyByIds(team.agentIds));
+    return this.hydrateTeam(team, await agentService.getManyByIds(team.agentIds));
   }
 
   // ------------------------------------------------------------------
   // Workspace (aggregated view for mobile)
   // ------------------------------------------------------------------
 
-  getWorkspace(projectId: EntityId): WorkspaceView {
-    const project = this.getById(projectId);
-    const team = this.getTeam(projectId);
-    const room = this.getRoom(projectId);
+  async getWorkspace(projectId: EntityId): Promise<WorkspaceView> {
+    const [project, team, room] = await Promise.all([
+      this.getById(projectId),
+      this.getTeam(projectId),
+      this.getRoom(projectId),
+    ]);
 
     return {
       project,
@@ -148,63 +150,67 @@ export class ProjectService {
   // Room state
   // ------------------------------------------------------------------
 
-  getRoom(projectId: EntityId): RoomState {
-    return store.rooms.get(projectId) ?? this.initRoom(projectId);
+  /** Composes the room read model: meta + a bounded slice of the transcript. */
+  async getRoom(projectId: EntityId, limit = ROOM_HISTORY_LIMIT): Promise<RoomState> {
+    const meta = await this.ensureRoom(projectId);
+    const messageHistory = await repos().rooms.findRecentMessages(projectId, limit);
+    return { ...meta, messageHistory };
   }
 
-  /** Appends a message and enforces the rolling history window. */
-  pushRoomMessage(projectId: EntityId, message: Omit<RoomMessage, 'id' | 'timestamp'>): RoomState {
-    const room = this.getRoom(projectId);
-    const entry: RoomMessage = {
+  /** Appends a message to the room's durable log. */
+  async pushRoomMessage(
+    projectId: EntityId,
+    message: Omit<RoomMessage, 'id' | 'timestamp' | 'projectId'>,
+  ): Promise<RoomMessage> {
+    await this.ensureRoom(projectId);
+    return repos().rooms.appendMessage({
       ...message,
       id: uuid(),
+      projectId,
       timestamp: new Date().toISOString(),
-    };
-
-    const history = [...room.messageHistory, entry].slice(-ROOM_HISTORY_LIMIT);
-    const updated: RoomState = {
-      ...room,
-      messageHistory: history,
-      updatedAt: entry.timestamp,
-    };
-    store.rooms.set(projectId, updated);
-    return updated;
+    });
   }
 
-  /** Marks which agent currently holds the floor (null = open floor). */
-  setActiveSpeaker(projectId: EntityId, agentId: EntityId | null): RoomState {
-    const room = this.getRoom(projectId);
-    const updated: RoomState = {
-      ...room,
+  /**
+   * Marks which agent currently holds the floor (null = open floor).
+   * Granting the floor also advances `lastSpeakerId`, which is what keeps
+   * the rotation moving past an agent whose turn fails.
+   */
+  async setActiveSpeaker(projectId: EntityId, agentId: EntityId | null): Promise<RoomMeta> {
+    const meta = await this.ensureRoom(projectId);
+    return repos().rooms.saveMeta({
+      ...meta,
       activeSpeakerId: agentId,
+      lastSpeakerId: agentId ?? meta.lastSpeakerId ?? null,
       updatedAt: new Date().toISOString(),
-    };
-    store.rooms.set(projectId, updated);
-    return updated;
+    });
   }
 
   /** Toggles the audio session flag — LiveKit wires into this in a later sprint. */
-  setAudioActive(projectId: EntityId, isAudioActive: boolean): RoomState {
-    const room = this.getRoom(projectId);
-    const updated: RoomState = {
-      ...room,
+  async setAudioActive(projectId: EntityId, isAudioActive: boolean): Promise<RoomMeta> {
+    const meta = await this.ensureRoom(projectId);
+    return repos().rooms.saveMeta({
+      ...meta,
       isAudioActive,
       updatedAt: new Date().toISOString(),
-    };
-    store.rooms.set(projectId, updated);
-    return updated;
+    });
   }
 
-  private initRoom(projectId: EntityId): RoomState {
-    const room: RoomState = {
+  private async ensureRoom(projectId: EntityId): Promise<RoomMeta> {
+    const meta = await repos().rooms.findMeta(projectId);
+    if (!meta) return this.initRoom(projectId);
+    // Tolerate snapshots written before lastSpeakerId existed.
+    return { ...meta, lastSpeakerId: meta.lastSpeakerId ?? null };
+  }
+
+  private async initRoom(projectId: EntityId): Promise<RoomMeta> {
+    return repos().rooms.saveMeta({
       projectId,
       activeSpeakerId: null,
+      lastSpeakerId: null,
       isAudioActive: false,
-      messageHistory: [],
       updatedAt: new Date().toISOString(),
-    };
-    store.rooms.set(projectId, room);
-    return room;
+    });
   }
 
   private hydrateTeam(team: Team, agents: Agent[]): TeamWithAgents {

@@ -6,10 +6,10 @@ import { sendSuccess } from '../utils/api-response';
 
 export class RoomController {
   /** GET /api/projects/:id/room */
-  getRoom(req: Request, res: Response, next: NextFunction): void {
+  async getRoom(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      projectService.getById(req.params.id); // 404s on unknown project
-      sendSuccess(res, projectService.getRoom(req.params.id));
+      await projectService.getById(req.params.id); // 404s on unknown project
+      sendSuccess(res, await projectService.getRoom(req.params.id));
     } catch (err) {
       next(err);
     }
@@ -22,21 +22,21 @@ export class RoomController {
    */
   async dispatch(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const result = await orchestratorService.dispatch(req.params.id, req.body);
-      sendSuccess(res, result, 201);
+      sendSuccess(res, await orchestratorService.dispatch(req.params.id, req.body), 201);
     } catch (err) {
       next(err);
     }
   }
 
   /** PATCH /api/projects/:id/room/audio — Body: { isAudioActive: boolean } */
-  setAudio(req: Request, res: Response, next: NextFunction): void {
+  async setAudio(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const room = projectService.setAudioActive(
+      await projectService.getById(req.params.id);
+      const meta = await projectService.setAudioActive(
         req.params.id,
         Boolean(req.body?.isAudioActive),
       );
-      sendSuccess(res, room);
+      sendSuccess(res, meta);
     } catch (err) {
       next(err);
     }

@@ -79,7 +79,7 @@ export class OrchestratorService {
     projectId: EntityId,
     input: DispatchInput,
   ): Promise<DispatchResult> {
-    const workspace = projectService.getWorkspace(projectId);
+    const workspace = await projectService.getWorkspace(projectId);
     const roster = workspace.activeAgents;
 
     if (roster.length === 0) {
@@ -89,12 +89,11 @@ export class OrchestratorService {
     }
 
     // 1. Record the inbound message.
-    const inboundRoom = projectService.pushRoomMessage(projectId, {
+    const inbound = await projectService.pushRoomMessage(projectId, {
       senderId: input.senderId ?? 'human',
       senderType: input.senderType ?? 'human',
       content: input.content.trim(),
     });
-    const inbound = inboundRoom.messageHistory[inboundRoom.messageHistory.length - 1];
 
     // 2. Decide who answers. Rotation is derived from the transcript, not
     //    from activeSpeakerId — that field is transient and gets cleared at
@@ -103,7 +102,7 @@ export class OrchestratorService {
       roster,
       input.content,
       input.strategy ?? 'directed',
-      this.lastAgentSpeaker(inboundRoom.messageHistory),
+      (await projectService.getRoom(projectId, 1)).lastSpeakerId,
     ).slice(0, env.orchestration.maxTurnsPerDispatch);
 
     // 3. Give each speaker the floor, sequentially — the transcript each
@@ -113,13 +112,13 @@ export class OrchestratorService {
       turns.push(await this.takeTurn(projectId, agent, roster));
     }
 
-    projectService.setActiveSpeaker(projectId, null);
+    await projectService.setActiveSpeaker(projectId, null);
 
     return {
       projectId,
       inbound,
       turns,
-      room: projectService.getRoom(projectId),
+      room: await projectService.getRoom(projectId),
     };
   }
 
@@ -129,12 +128,14 @@ export class OrchestratorService {
     agent: Agent,
     roster: Agent[],
   ): Promise<TurnOutcome> {
-    projectService.setActiveSpeaker(projectId, agent.id);
+    await projectService.setActiveSpeaker(projectId, agent.id);
 
     try {
-      const room = projectService.getRoom(projectId);
-      const history = room.messageHistory.slice(-env.orchestration.contextWindowMessages);
-      const transcript = buildTranscript(agent, history, this.speakerNames(roster));
+      const room = await projectService.getRoom(
+        projectId,
+        env.orchestration.contextWindowMessages,
+      );
+      const transcript = buildTranscript(agent, room.messageHistory, this.speakerNames(roster));
 
       if (transcript.length === 0) {
         throw new AppError('No usable conversation context for this turn', 422);
@@ -152,7 +153,7 @@ export class OrchestratorService {
         throw new AppError('Provider returned an empty response', 502);
       }
 
-      const updated = projectService.pushRoomMessage(projectId, {
+      const reply = await projectService.pushRoomMessage(projectId, {
         senderId: agent.id,
         senderType: 'agent',
         content: result.content,
@@ -162,7 +163,7 @@ export class OrchestratorService {
         agentId: agent.id,
         agentName: agent.name,
         status: 'spoke',
-        message: updated.messageHistory[updated.messageHistory.length - 1],
+        message: reply,
         error: null,
         usage: result.usage,
         latencyMs: result.latencyMs,
@@ -233,14 +234,6 @@ export class OrchestratorService {
     const full = agent.name.toLowerCase().replace(/\s+/g, '');
     const parts = agent.name.toLowerCase().split(/\s+/);
     return full === mention || parts.includes(mention);
-  }
-
-  /** Most recent agent to speak in the room, for round-robin continuity. */
-  private lastAgentSpeaker(history: RoomMessage[]): EntityId | null {
-    for (let i = history.length - 1; i >= 0; i--) {
-      if (history[i].senderType === 'agent') return history[i].senderId;
-    }
-    return null;
   }
 
   private nextInRotation(roster: Agent[], lastSpeakerId: EntityId | null): Agent {

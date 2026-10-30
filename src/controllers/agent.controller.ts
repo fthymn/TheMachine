@@ -4,27 +4,27 @@ import { sendSuccess } from '../utils/api-response';
 
 export class AgentController {
   /** POST /api/agents */
-  create(req: Request, res: Response, next: NextFunction): void {
+  async create(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      sendSuccess(res, agentService.create(req.body), 201);
+      sendSuccess(res, await agentService.create(req.body), 201);
     } catch (err) {
       next(err);
     }
   }
 
   /** GET /api/agents */
-  getAll(_req: Request, res: Response, next: NextFunction): void {
+  async getAll(_req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      sendSuccess(res, agentService.getAll());
+      sendSuccess(res, await agentService.getAll());
     } catch (err) {
       next(err);
     }
   }
 
   /** GET /api/agents/:id */
-  getById(req: Request, res: Response, next: NextFunction): void {
+  async getById(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      sendSuccess(res, agentService.getById(req.params.id));
+      sendSuccess(res, await agentService.getById(req.params.id));
     } catch (err) {
       next(err);
     }

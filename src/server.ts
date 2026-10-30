@@ -3,20 +3,37 @@ dotenv.config();
 
 import { createApp } from './app';
 import { seedDatabase } from './data/seed';
+import { initPersistence, shutdownPersistence } from './repositories';
+import { env } from './config/env';
 
-const PORT = Number(process.env.PORT) || 3000;
-
-function bootstrap(): void {
-  seedDatabase();
+async function bootstrap(): Promise<void> {
+  // Persistence first: services resolve repositories lazily but the
+  // seeder runs immediately, so the container must already exist.
+  await initPersistence();
+  await seedDatabase();
 
   const app = createApp();
-  app.listen(PORT, () => {
+  const server = app.listen(env.port, () => {
     console.log('──────────────────────────────────────────────');
     console.log('  THE MACHINE — Multi-Agent Orchestration API');
-    console.log(`  Listening on http://localhost:${PORT}`);
+    console.log(`  Listening on http://localhost:${env.port}`);
     console.log(`  Health check:  GET /api/health`);
     console.log('──────────────────────────────────────────────');
   });
+
+  // Flush pending snapshot writes before the process exits, otherwise a
+  // debounced write from the last few hundred milliseconds is lost.
+  const shutdown = (signal: string) => async (): Promise<void> => {
+    console.log(`\n[Shutdown] ${signal} received — flushing state…`);
+    server.close();
+    await shutdownPersistence();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown('SIGINT'));
+  process.on('SIGTERM', shutdown('SIGTERM'));
 }
 
-bootstrap();
+bootstrap().catch((err) => {
+  console.error('[Bootstrap] Failed to start:', err);
+  process.exit(1);
+});

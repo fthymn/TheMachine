@@ -2,6 +2,8 @@ import { NextFunction, Request, Response } from 'express';
 import { orchestratorService } from '../services/orchestrator.service';
 import { projectService } from '../services/project.service';
 import { runtimeRegistry } from '../runtime/runtime.registry';
+import { toolRegistry } from '../tools/tool.registry';
+import { mcpManager } from '../mcp/mcp.manager';
 import { sendSuccess } from '../utils/api-response';
 
 export class RoomController {
@@ -37,6 +39,18 @@ export class RoomController {
         Boolean(req.body?.isAudioActive),
       );
       sendSuccess(res, meta);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /** GET /api/tools — what agents can currently reach, and which MCP servers backed it. */
+  toolStatus(_req: Request, res: Response, next: NextFunction): void {
+    try {
+      sendSuccess(res, {
+        tools: toolRegistry.definitions().map((t) => ({ name: t.name, description: t.description })),
+        mcpServers: mcpManager.status(),
+      });
     } catch (err) {
       next(err);
     }

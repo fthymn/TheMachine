@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { projectController } from '../controllers/project.controller';
 import { roomController } from '../controllers/room.controller';
+import { streamController } from '../controllers/stream.controller';
 
 const router = Router();
 
@@ -14,5 +15,6 @@ router.get('/:id/workspace', projectController.getWorkspace.bind(projectControll
 router.get('/:id/room', roomController.getRoom.bind(roomController));
 router.post('/:id/room/messages', roomController.dispatch.bind(roomController));
 router.patch('/:id/room/audio', roomController.setAudio.bind(roomController));
+router.get('/:id/room/stream', streamController.stream.bind(streamController));
 
 export default router;

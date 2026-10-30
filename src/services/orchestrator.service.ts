@@ -1,7 +1,15 @@
 import { env } from '../config/env';
+import { roomEvents } from '../events/room-events';
 import { Agent, EntityId, RoomMessage, RoomState } from '../models';
 import { runtimeRegistry } from '../runtime/runtime.registry';
-import { CompletionResult } from '../runtime/runtime.types';
+import {
+  CompletionRequest,
+  CompletionResult,
+  RuntimeMessage,
+  ToolCall,
+  ToolResult,
+} from '../runtime/runtime.types';
+import { toolRegistry } from '../tools/tool.registry';
 import { AppError, ValidationError } from '../utils/app-error';
 import { buildTranscript, extractMentions } from '../utils/transcript';
 import { projectService } from './project.service';
@@ -22,6 +30,14 @@ export interface DispatchInput {
   strategy?: RoutingStrategy;
 }
 
+/** A tool invocation and its outcome, surfaced for audit. */
+export interface ToolTrace {
+  name: string;
+  arguments: Record<string, unknown>;
+  isError: boolean;
+  resultPreview: string;
+}
+
 /** One agent's turn, including failures — a broken provider must not kill the room. */
 export interface TurnOutcome {
   agentId: EntityId;
@@ -31,6 +47,8 @@ export interface TurnOutcome {
   error: string | null;
   usage: CompletionResult['usage'] | null;
   latencyMs: number | null;
+  /** Tools this agent ran while producing its answer. */
+  tools: ToolTrace[];
 }
 
 export interface DispatchResult {
@@ -45,15 +63,22 @@ export interface DispatchResult {
  * ------------------------------------------------------------------
  * Owns the conversation loop: a message lands in a room, the
  * orchestrator decides which agents should answer, gives each one the
- * transcript from its own perspective, and writes the replies back.
+ * transcript from its own perspective, lets it use tools, and writes the
+ * replies back.
  *
- * Three safeguards are deliberate:
+ * Four safeguards are deliberate:
  *   1. Per-room lock — concurrent dispatches would interleave turns and
  *      corrupt the transcript ordering.
  *   2. Turn cap — agents replying to agents is the point of the platform
  *      and also the way to burn a token budget in ninety seconds.
- *   3. Isolated failures — one unreachable provider degrades to a failed
- *      turn, not a 500 for the whole room.
+ *   3. Tool-iteration cap — a model can loop on a failing tool forever;
+ *      after the cap it is asked to answer with what it has.
+ *   4. Isolated failures — one unreachable provider or wedged tool
+ *      degrades to a failed turn, not a 500 for the whole room.
+ *
+ * Turns always run through `stream()` rather than `complete()`. One code
+ * path is less to get wrong, and live deltas cost nothing when nobody is
+ * watching — `complete()` stays in the contract for non-room callers.
  */
 export class OrchestratorService {
   /** projectId -> dispatch in flight. */
@@ -72,6 +97,7 @@ export class OrchestratorService {
       return await this.runDispatch(projectId, input);
     } finally {
       this.locks.delete(projectId);
+      roomEvents.publish({ type: 'dispatch.finished', projectId });
     }
   }
 
@@ -94,10 +120,10 @@ export class OrchestratorService {
       senderType: input.senderType ?? 'human',
       content: input.content.trim(),
     });
+    roomEvents.publish({ type: 'message.created', projectId, message: inbound });
 
-    // 2. Decide who answers. Rotation is derived from the transcript, not
-    //    from activeSpeakerId — that field is transient and gets cleared at
-    //    the end of every dispatch, which would peg the rotation to roster[0].
+    // 2. Decide who answers. Rotation reads the durable lastSpeakerId so a
+    //    failing agent can't hold the floor forever.
     const speakers = this.selectSpeakers(
       roster,
       input.content,
@@ -112,7 +138,8 @@ export class OrchestratorService {
       turns.push(await this.takeTurn(projectId, agent, roster));
     }
 
-    await projectService.setActiveSpeaker(projectId, null);
+    const meta = await projectService.setActiveSpeaker(projectId, null);
+    roomEvents.publish({ type: 'room.updated', projectId, meta });
 
     return {
       projectId,
@@ -122,32 +149,42 @@ export class OrchestratorService {
     };
   }
 
-  /** Runs a single agent's turn and writes its reply into the room. */
+  /**
+   * Runs a single agent's turn — including any tool round-trips — and
+   * writes its reply into the room.
+   */
   private async takeTurn(
     projectId: EntityId,
     agent: Agent,
     roster: Agent[],
   ): Promise<TurnOutcome> {
     await projectService.setActiveSpeaker(projectId, agent.id);
+    roomEvents.publish({
+      type: 'turn.started',
+      projectId,
+      agentId: agent.id,
+      agentName: agent.name,
+    });
+
+    const traces: ToolTrace[] = [];
 
     try {
       const room = await projectService.getRoom(
         projectId,
         env.orchestration.contextWindowMessages,
       );
-      const transcript = buildTranscript(agent, room.messageHistory, this.speakerNames(roster));
+      const messages = buildTranscript(agent, room.messageHistory, this.speakerNames(roster));
 
-      if (transcript.length === 0) {
+      if (messages.length === 0) {
         throw new AppError('No usable conversation context for this turn', 422);
       }
 
-      const runtime = runtimeRegistry.get(agent.provider);
-      const result = await runtime.complete({
-        systemPrompt: this.composeSystemPrompt(agent, roster),
-        messages: transcript,
-        modelName: agent.modelName,
-        maxTokens: env.orchestration.defaultMaxTokens,
-      });
+      const { result, latencyMs } = await this.runAgentLoop(
+        projectId,
+        agent,
+        messages,
+        traces,
+      );
 
       if (!result.content) {
         throw new AppError('Provider returned an empty response', 502);
@@ -158,6 +195,14 @@ export class OrchestratorService {
         senderType: 'agent',
         content: result.content,
       });
+      roomEvents.publish({ type: 'message.created', projectId, message: reply });
+      roomEvents.publish({
+        type: 'turn.completed',
+        projectId,
+        agentId: agent.id,
+        usage: result.usage,
+        latencyMs,
+      });
 
       return {
         agentId: agent.id,
@@ -166,11 +211,18 @@ export class OrchestratorService {
         message: reply,
         error: null,
         usage: result.usage,
-        latencyMs: result.latencyMs,
+        latencyMs,
+        tools: traces,
       };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       console.warn(`[Orchestrator] ${agent.name} turn failed: ${reason}`);
+      roomEvents.publish({
+        type: 'turn.failed',
+        projectId,
+        agentId: agent.id,
+        error: reason,
+      });
 
       return {
         agentId: agent.id,
@@ -180,8 +232,118 @@ export class OrchestratorService {
         error: reason,
         usage: null,
         latencyMs: null,
+        tools: traces,
       };
     }
+  }
+
+  /**
+   * The model/tool loop. Runs until the model answers without requesting
+   * tools, or the iteration cap is hit — at which point tools are
+   * withheld so the model must answer with what it has.
+   *
+   * Tool activity is published as events and returned in the turn's
+   * trace, but is deliberately NOT written into the room transcript: a
+   * file read is an agent's working-out, not conversation, and putting
+   * every one into the shared history would crowd out the actual
+   * discussion in every other agent's context window.
+   */
+  private async runAgentLoop(
+    projectId: EntityId,
+    agent: Agent,
+    messages: RuntimeMessage[],
+    traces: ToolTrace[],
+  ): Promise<{ result: CompletionResult; latencyMs: number }> {
+    const systemPrompt = this.composeSystemPrompt(agent);
+    const startedAt = Date.now();
+
+    const working = [...messages];
+
+    for (let iteration = 0; ; iteration++) {
+      const lastRound = iteration >= env.orchestration.maxToolIterations;
+      const tools = lastRound ? [] : toolRegistry.definitions();
+
+      const result = await this.streamOnce(projectId, agent, {
+        systemPrompt,
+        messages: working,
+        modelName: agent.modelName,
+        maxTokens: env.orchestration.defaultMaxTokens,
+        ...(tools.length ? { tools } : {}),
+      });
+
+      if (result.toolCalls.length === 0 || lastRound) {
+        return { result, latencyMs: Date.now() - startedAt };
+      }
+
+      // Record what the model asked for, then feed the answers back.
+      working.push({
+        role: 'assistant',
+        content: result.content,
+        toolCalls: result.toolCalls,
+      });
+
+      for (const call of result.toolCalls) {
+        const toolResult = await this.runTool(projectId, agent, call);
+        traces.push({
+          name: call.name,
+          arguments: call.arguments,
+          isError: toolResult.isError,
+          resultPreview: preview(toolResult.content),
+        });
+        working.push({ role: 'tool', content: toolResult.content, toolResult });
+      }
+    }
+  }
+
+  /** Consumes a stream, republishing deltas, and returns the final result. */
+  private async streamOnce(
+    projectId: EntityId,
+    agent: Agent,
+    request: CompletionRequest,
+  ): Promise<CompletionResult> {
+    const runtime = runtimeRegistry.get(agent.provider);
+    let final: CompletionResult | null = null;
+
+    for await (const event of runtime.stream(request)) {
+      if (event.type === 'delta') {
+        roomEvents.publish({
+          type: 'turn.delta',
+          projectId,
+          agentId: agent.id,
+          text: event.text,
+        });
+      } else {
+        final = event.result;
+      }
+    }
+
+    if (!final) {
+      throw new AppError(`[${agent.provider}] stream ended without a result`, 502);
+    }
+    return final;
+  }
+
+  private async runTool(
+    projectId: EntityId,
+    agent: Agent,
+    call: ToolCall,
+  ): Promise<ToolResult> {
+    roomEvents.publish({ type: 'tool.called', projectId, agentId: agent.id, call });
+
+    const result = await toolRegistry.execute(call, {
+      projectId,
+      agentId: agent.id,
+      agentName: agent.name,
+    });
+
+    roomEvents.publish({
+      type: 'tool.result',
+      projectId,
+      agentId: agent.id,
+      name: result.name,
+      isError: result.isError,
+    });
+    return result;
   }
 
   /**
@@ -189,22 +351,27 @@ export class OrchestratorService {
    * and how to behave in a shared channel. The persona stays the agent's
    * own; this only adds the stage directions.
    */
-  private composeSystemPrompt(agent: Agent, roster: Agent[]): string {
-    const others = roster
-      .filter((a) => a.id !== agent.id)
-      .map((a) => `- ${a.name} (${a.title})`)
-      .join('\n');
-
-    return [
+  private composeSystemPrompt(agent: Agent): string {
+    const lines = [
       agent.backstory,
       '',
       '--- ROOM CONTEXT ---',
       `You are ${agent.name}, the ${agent.title}, in a shared working room.`,
-      others ? `Other participants:\n${others}` : 'You are currently the only agent present.',
       'Messages are speaker-labelled. Reply only as yourself — never write another participant\'s lines.',
       'Be concise and concrete. Address teammates by name with @Name when you need their input.',
       'If nothing useful remains to add, say so briefly rather than padding.',
-    ].join('\n');
+    ];
+
+    if (toolRegistry.size > 0) {
+      lines.push(
+        '',
+        'You have tools available. Use them to check facts and record decisions rather than',
+        'guessing or asking a teammate to do it for you. After using a tool, say what you found',
+        'or changed — teammates see your message, not your tool calls.',
+      );
+    }
+
+    return lines.join('\n');
   }
 
   /** Picks the responders for this cycle. */
@@ -252,3 +419,8 @@ export class OrchestratorService {
 }
 
 export const orchestratorService = new OrchestratorService();
+
+function preview(text: string, limit = 160): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > limit ? `${flat.slice(0, limit)}…` : flat;
+}

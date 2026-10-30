@@ -1,22 +1,31 @@
 import { env } from '../../config/env';
 import { AgentProvider } from '../../models';
 import { BaseRuntime } from '../base.runtime';
-import { CompletionRequest, CompletionResult } from '../runtime.types';
+import {
+  CompletionRequest,
+  CompletionResult,
+  RuntimeMessage,
+  StreamEvent,
+  ToolCall,
+} from '../runtime.types';
+
+interface GooglePart {
+  text?: string;
+  functionCall?: { name?: string; args?: Record<string, unknown> };
+}
 
 interface GoogleResponse {
-  candidates?: Array<{
-    content?: { parts?: Array<{ text?: string }> };
-    finishReason?: string;
-  }>;
+  candidates?: Array<{ content?: { parts?: GooglePart[] }; finishReason?: string }>;
   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
 }
 
 /**
  * GoogleRuntime
- * Notable vendor traits: the assistant role is called 'model', turns are
- * `contents` with a `parts` array, the system prompt goes in
- * `systemInstruction`, and generation settings nest under
- * `generationConfig`.
+ * Vendor traits: the assistant role is called 'model'; turns are
+ * `contents` with a `parts` array; the system prompt lives in
+ * `systemInstruction`; tool calls are `functionCall` parts with **no id**
+ * (so ids are synthesized and matched back by name); results are
+ * `functionResponse` parts sent under the user role.
  */
 export class GoogleRuntime extends BaseRuntime {
   readonly provider = AgentProvider.GOOGLE;
@@ -29,39 +38,18 @@ export class GoogleRuntime extends BaseRuntime {
     this.assertConfigured();
     const startedAt = Date.now();
 
-    const generationConfig: Record<string, unknown> = {
-      maxOutputTokens: request.maxTokens,
-    };
-    if (request.temperature !== undefined) {
-      generationConfig.temperature = request.temperature;
-    }
-
-    const payload = {
-      systemInstruction: { parts: [{ text: request.systemPrompt }] },
-      contents: request.messages.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      })),
-      generationConfig,
-    };
-
-    const url =
-      `${env.providers.google.baseUrl}/v1beta/models/` +
-      `${encodeURIComponent(request.modelName)}:generateContent`;
-
-    // Key travels in a header rather than a query string — keeps it out of logs.
-    const data = await this.postJson<GoogleResponse>(url, payload, {
-      'x-goog-api-key': env.providers.google.apiKey,
-    });
+    const data = await this.postJson<GoogleResponse>(
+      this.url(request.modelName, false),
+      this.payload(request),
+      this.headers(),
+    );
 
     const candidate = data.candidates?.[0];
-    const text = (candidate?.content?.parts ?? [])
-      .map((part) => part.text ?? '')
-      .join('\n')
-      .trim();
+    const parts = candidate?.content?.parts ?? [];
 
     return {
-      content: text,
+      content: parts.map((p) => p.text ?? '').join('').trim(),
+      toolCalls: this.extractCalls(parts),
       provider: this.provider,
       modelName: request.modelName,
       usage: {
@@ -71,5 +59,158 @@ export class GoogleRuntime extends BaseRuntime {
       finishReason: candidate?.finishReason ?? null,
       latencyMs: Date.now() - startedAt,
     };
+  }
+
+  async *stream(request: CompletionRequest): AsyncIterable<StreamEvent> {
+    this.assertConfigured();
+    const startedAt = Date.now();
+
+    let text = '';
+    let finishReason: string | null = null;
+    let inputTokens: number | null = null;
+    let outputTokens: number | null = null;
+    const toolCalls: ToolCall[] = [];
+
+    for await (const line of this.postLines(
+      this.url(request.modelName, true),
+      this.payload(request),
+      this.headers(),
+    )) {
+      const raw = this.sseData(line);
+      if (!raw) continue;
+
+      const chunk = safeParse(raw) as GoogleResponse | null;
+      if (!chunk) continue;
+
+      inputTokens = chunk.usageMetadata?.promptTokenCount ?? inputTokens;
+      outputTokens = chunk.usageMetadata?.candidatesTokenCount ?? outputTokens;
+
+      const candidate = chunk.candidates?.[0];
+      finishReason = candidate?.finishReason ?? finishReason;
+
+      for (const part of candidate?.content?.parts ?? []) {
+        if (typeof part.text === 'string' && part.text) {
+          text += part.text;
+          yield { type: 'delta', text: part.text };
+        }
+        if (part.functionCall) {
+          // Unlike text, function calls arrive whole rather than fragmented.
+          toolCalls.push({
+            id: this.synthesizeCallId(part.functionCall.name ?? 'tool', toolCalls.length),
+            name: part.functionCall.name ?? '',
+            arguments: part.functionCall.args ?? {},
+          });
+        }
+      }
+    }
+
+    yield {
+      type: 'done',
+      result: {
+        content: text.trim(),
+        toolCalls,
+        provider: this.provider,
+        modelName: request.modelName,
+        usage: { inputTokens, outputTokens },
+        finishReason,
+        latencyMs: Date.now() - startedAt,
+      },
+    };
+  }
+
+  private url(modelName: string, stream: boolean): string {
+    const method = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+    return (
+      `${env.providers.google.baseUrl}/v1beta/models/` +
+      `${encodeURIComponent(modelName)}:${method}`
+    );
+  }
+
+  /** Key travels in a header rather than a query string — keeps it out of logs. */
+  private headers(): Record<string, string> {
+    return { 'x-goog-api-key': env.providers.google.apiKey };
+  }
+
+  private payload(request: CompletionRequest): Record<string, unknown> {
+    const generationConfig: Record<string, unknown> = {
+      maxOutputTokens: request.maxTokens,
+    };
+    if (request.temperature !== undefined) {
+      generationConfig.temperature = request.temperature;
+    }
+
+    const payload: Record<string, unknown> = {
+      systemInstruction: { parts: [{ text: request.systemPrompt }] },
+      contents: this.toWire(request.messages),
+      generationConfig,
+    };
+
+    if (request.tools?.length) {
+      payload.tools = [
+        {
+          functionDeclarations: request.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters,
+          })),
+        },
+      ];
+    }
+    return payload;
+  }
+
+  private extractCalls(parts: GooglePart[]): ToolCall[] {
+    return parts
+      .filter((p) => p.functionCall)
+      .map((p, i) => ({
+        id: this.synthesizeCallId(p.functionCall?.name ?? 'tool', i),
+        name: p.functionCall?.name ?? '',
+        arguments: p.functionCall?.args ?? {},
+      }));
+  }
+
+  private toWire(messages: RuntimeMessage[]): Record<string, unknown>[] {
+    const contents: Record<string, unknown>[] = [];
+
+    for (const message of messages) {
+      if (message.role === 'tool' && message.toolResult) {
+        const part = {
+          functionResponse: {
+            name: message.toolResult.name,
+            // Gemini expects an object, not a bare string.
+            response: message.toolResult.isError
+              ? { error: message.toolResult.content }
+              : { result: message.toolResult.content },
+          },
+        };
+        const previous = contents[contents.length - 1];
+        if (previous?.role === 'user' && Array.isArray(previous.parts)) {
+          (previous.parts as unknown[]).push(part);
+        } else {
+          contents.push({ role: 'user', parts: [part] });
+        }
+        continue;
+      }
+
+      const parts: unknown[] = [];
+      if (message.content) parts.push({ text: message.content });
+      for (const call of message.toolCalls ?? []) {
+        parts.push({ functionCall: { name: call.name, args: call.arguments } });
+      }
+      if (parts.length === 0) continue;
+
+      contents.push({ role: message.role === 'assistant' ? 'model' : 'user', parts });
+    }
+
+    return contents;
+  }
+}
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+function safeParse(raw: string): any | null {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
   }
 }

@@ -4,6 +4,8 @@ dotenv.config();
 import { createApp } from './app';
 import { seedDatabase } from './data/seed';
 import { initPersistence, shutdownPersistence } from './repositories';
+import { bootstrapTools } from './tools/bootstrap-tools';
+import { mcpManager } from './mcp/mcp.manager';
 import { env } from './config/env';
 
 async function bootstrap(): Promise<void> {
@@ -11,6 +13,7 @@ async function bootstrap(): Promise<void> {
   // seeder runs immediately, so the container must already exist.
   await initPersistence();
   await seedDatabase();
+  await bootstrapTools();
 
   const app = createApp();
   const server = app.listen(env.port, () => {
@@ -26,6 +29,7 @@ async function bootstrap(): Promise<void> {
   const shutdown = (signal: string) => async (): Promise<void> => {
     console.log(`\n[Shutdown] ${signal} received — flushing state…`);
     server.close();
+    await mcpManager.disconnectAll();
     await shutdownPersistence();
     process.exit(0);
   };

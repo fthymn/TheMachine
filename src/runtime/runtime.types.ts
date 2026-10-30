@@ -8,15 +8,58 @@ import { AgentProvider } from '../models';
  * Nothing below mentions Anthropic, OpenAI, Google or Ollama. Adapters
  * translate these shapes into provider wire formats and back, so the
  * domain layer never learns that "system prompt" is a top-level field
- * for one vendor and a message role for another.
+ * for one vendor and a message role for another, or that one vendor
+ * returns tool arguments as a JSON string and another as an object.
  */
 
-export type RuntimeRole = 'user' | 'assistant';
+export type RuntimeRole = 'user' | 'assistant' | 'tool';
 
-/** One turn of conversation as the runtime sees it. */
+/* ------------------------------------------------------------------ */
+/* Tools                                                               */
+/* ------------------------------------------------------------------ */
+
+/** A capability offered to the model, described with JSON Schema. */
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  /** JSON Schema object describing the arguments. */
+  parameters: Record<string, unknown>;
+}
+
+/** The model asking for a tool to be run. */
+export interface ToolCall {
+  /** Provider-issued id. Synthesized when a vendor doesn't supply one. */
+  id: string;
+  name: string;
+  /** Always a parsed object here — string-encoded arguments are decoded by the adapter. */
+  arguments: Record<string, unknown>;
+}
+
+/** The outcome of running a tool, fed back to the model. */
+export interface ToolResult {
+  callId: string;
+  name: string;
+  content: string;
+  isError: boolean;
+}
+
+/* ------------------------------------------------------------------ */
+/* Conversation                                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One turn of conversation as the runtime sees it.
+ *
+ * An assistant turn may carry `toolCalls`; a `tool` turn carries exactly
+ * one `toolResult`. Adapters are responsible for reshaping both into
+ * whatever their vendor expects — a content block for one, a dedicated
+ * message role for another.
+ */
 export interface RuntimeMessage {
   role: RuntimeRole;
   content: string;
+  toolCalls?: ToolCall[];
+  toolResult?: ToolResult;
 }
 
 /** What the orchestrator hands to a runtime. */
@@ -28,6 +71,8 @@ export interface CompletionRequest {
   modelName: string;
   maxTokens: number;
   temperature?: number;
+  /** Tools the model may call this turn. Omitted or empty = no tools. */
+  tools?: ToolDefinition[];
 }
 
 /** Normalized token accounting — null when a provider doesn't report it. */
@@ -39,6 +84,8 @@ export interface TokenUsage {
 /** What every runtime returns, regardless of vendor. */
 export interface CompletionResult {
   content: string;
+  /** Non-empty when the model wants tools run before it can finish. */
+  toolCalls: ToolCall[];
   provider: AgentProvider;
   modelName: string;
   usage: TokenUsage;
@@ -47,6 +94,19 @@ export interface CompletionResult {
   /** Wall-clock duration of the provider call, in milliseconds. */
   latencyMs: number;
 }
+
+/* ------------------------------------------------------------------ */
+/* Streaming                                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Incremental output. `delta` events carry text as it is generated;
+ * `done` carries the assembled result, so a consumer that only cares
+ * about the final answer can ignore everything else.
+ */
+export type StreamEvent =
+  | { type: 'delta'; text: string }
+  | { type: 'done'; result: CompletionResult };
 
 /**
  * IAgentRuntime — the seam between the orchestrator and the outside world.
@@ -60,6 +120,12 @@ export interface IAgentRuntime {
   /** False when credentials/host are missing, so we can fail fast with a clear message. */
   isConfigured(): boolean;
 
-  /** Single-shot completion. Streaming arrives in a later sprint as `stream()`. */
+  /** Single-shot completion. */
   complete(request: CompletionRequest): Promise<CompletionResult>;
+
+  /**
+   * Incremental completion. Implementations must always end with a `done`
+   * event so callers can rely on getting a CompletionResult either way.
+   */
+  stream(request: CompletionRequest): AsyncIterable<StreamEvent>;
 }

@@ -14,5 +14,6 @@ api.get('/health', (_req: Request, res: Response) => {
 api.use('/projects', projectRoutes);
 api.use('/agents', agentRoutes);
 api.get('/runtimes', roomController.runtimeStatus.bind(roomController));
+api.get('/tools', roomController.toolStatus.bind(roomController));
 
 export default api;

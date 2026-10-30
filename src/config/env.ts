@@ -61,5 +61,21 @@ export const env = {
     requestTimeoutMs: int('PROVIDER_TIMEOUT_MS', 60_000),
     /** Default output cap per agent turn. */
     defaultMaxTokens: int('DEFAULT_MAX_TOKENS', 1024),
+    /** Max tool round-trips inside a single agent turn before forcing an answer. */
+    maxToolIterations: int('MAX_TOOL_ITERATIONS', 5),
+  },
+
+  /** Model Context Protocol servers. */
+  mcp: {
+    /** JSON file using the same `mcpServers` shape other MCP hosts use. */
+    configPath: str('MCP_CONFIG_PATH', './mcp.config.json'),
+  },
+
+  /** Tool execution limits. */
+  tools: {
+    /** A wedged tool must not hold the room's dispatch lock open. */
+    timeoutMs: int('TOOL_TIMEOUT_MS', 30_000),
+    /** Tool output is truncated so one file read can't consume the context window. */
+    maxResultChars: int('TOOL_MAX_RESULT_CHARS', 8_000),
   },
 } as const;

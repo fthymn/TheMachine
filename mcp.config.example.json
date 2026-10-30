@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "obsidian": {
+      "command": "npx",
+      "args": ["-y", "obsidian-mcp", "/path/to/your/vault"]
+    },
+    "example-http": {
+      "transport": "http",
+      "url": "https://example.internal/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}

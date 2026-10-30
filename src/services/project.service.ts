@@ -171,6 +171,30 @@ export class ProjectService {
     return updated;
   }
 
+  /** Marks which agent currently holds the floor (null = open floor). */
+  setActiveSpeaker(projectId: EntityId, agentId: EntityId | null): RoomState {
+    const room = this.getRoom(projectId);
+    const updated: RoomState = {
+      ...room,
+      activeSpeakerId: agentId,
+      updatedAt: new Date().toISOString(),
+    };
+    store.rooms.set(projectId, updated);
+    return updated;
+  }
+
+  /** Toggles the audio session flag — LiveKit wires into this in a later sprint. */
+  setAudioActive(projectId: EntityId, isAudioActive: boolean): RoomState {
+    const room = this.getRoom(projectId);
+    const updated: RoomState = {
+      ...room,
+      isAudioActive,
+      updatedAt: new Date().toISOString(),
+    };
+    store.rooms.set(projectId, updated);
+    return updated;
+  }
+
   private initRoom(projectId: EntityId): RoomState {
     const room: RoomState = {
       projectId,

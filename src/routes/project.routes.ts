@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { projectController } from '../controllers/project.controller';
+import { roomController } from '../controllers/room.controller';
 
 const router = Router();
 
@@ -8,5 +9,10 @@ router.get('/', projectController.getAll.bind(projectController));
 router.get('/:id', projectController.getById.bind(projectController));
 router.post('/:id/team', projectController.assignTeam.bind(projectController));
 router.get('/:id/workspace', projectController.getWorkspace.bind(projectController));
+
+/* --- Live room (Sprint 2) --- */
+router.get('/:id/room', roomController.getRoom.bind(roomController));
+router.post('/:id/room/messages', roomController.dispatch.bind(roomController));
+router.patch('/:id/room/audio', roomController.setAudio.bind(roomController));
 
 export default router;

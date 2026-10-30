@@ -1,0 +1,56 @@
+/**
+ * env.ts
+ * ------------------------------------------------------------------
+ * Single, typed access point for environment variables.
+ * Nothing else in the codebase reads process.env directly — this keeps
+ * configuration auditable and makes it trivial to swap in a secrets
+ * manager later.
+ */
+
+function str(key: string, fallback = ''): string {
+  return process.env[key]?.trim() || fallback;
+}
+
+function int(key: string, fallback: number): number {
+  const raw = process.env[key];
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export const env = {
+  port: int('PORT', 3000),
+  nodeEnv: str('NODE_ENV', 'development'),
+
+  /** Provider credentials. Empty string === provider not configured. */
+  providers: {
+    anthropic: {
+      apiKey: str('ANTHROPIC_API_KEY'),
+      baseUrl: str('ANTHROPIC_BASE_URL', 'https://api.anthropic.com'),
+      apiVersion: str('ANTHROPIC_API_VERSION', '2023-06-01'),
+    },
+    openai: {
+      apiKey: str('OPENAI_API_KEY'),
+      baseUrl: str('OPENAI_BASE_URL', 'https://api.openai.com'),
+    },
+    google: {
+      apiKey: str('GOOGLE_API_KEY'),
+      baseUrl: str('GOOGLE_BASE_URL', 'https://generativelanguage.googleapis.com'),
+    },
+    ollama: {
+      /** Local runtime needs no key — only a reachable host. */
+      baseUrl: str('OLLAMA_BASE_URL', 'http://localhost:11434'),
+    },
+  },
+
+  /** Orchestration tuning. */
+  orchestration: {
+    /** Max agent replies produced by a single dispatch cycle (loop guard). */
+    maxTurnsPerDispatch: int('MAX_TURNS_PER_DISPATCH', 4),
+    /** How many past room messages get fed to an agent as context. */
+    contextWindowMessages: int('CONTEXT_WINDOW_MESSAGES', 20),
+    /** Per-request timeout for provider HTTP calls (ms). */
+    requestTimeoutMs: int('PROVIDER_TIMEOUT_MS', 60_000),
+    /** Default output cap per agent turn. */
+    defaultMaxTokens: int('DEFAULT_MAX_TOKENS', 1024),
+  },
+} as const;

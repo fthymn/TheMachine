@@ -38,6 +38,16 @@ export type IProjectRepository = IRepository<Project>;
 
 export interface ITeamRepository extends IRepository<Team> {
   findByProjectId(projectId: EntityId): Promise<Team | null>;
+  /**
+   * Replaces a project's team atomically.
+   *
+   * Doing this as delete-then-create in the service left a window where
+   * a failure in the create destroyed the old team while the project
+   * still pointed at it: getTeam() returned null, activeAgents was
+   * empty, and every subsequent dispatch failed with "no active agents".
+   * One malformed request permanently disabled the project.
+   */
+  replaceForProject(team: Team): Promise<Team>;
 }
 
 /**

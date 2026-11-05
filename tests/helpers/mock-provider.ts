@@ -12,6 +12,14 @@ import { createServer, IncomingMessage, Server, ServerResponse } from 'node:http
 /** The last body each endpoint received, for asserting on request shape. */
 export const lastRequest = new Map<string, Record<string, unknown>>();
 
+/**
+ * Scenario switch, so one server can also produce the failures a real
+ * provider produces: a stream cut before its terminal event, two tool
+ * calls at once, and HTTP errors on either side of the 500 boundary.
+ */
+export type Scenario = 'normal' | 'truncated' | 'parallel-tools' | 'http-400' | 'http-500';
+export const control = { scenario: 'normal' as Scenario };
+
 function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
     let raw = '';
@@ -37,11 +45,27 @@ function chunked(res: ServerResponse, lines: string[], contentType: string): voi
   }, 5);
 }
 
-export function startMockProvider(port: number): Promise<Server> {
+export function startMockProvider(
+  port: number,
+  onRequest?: (url: string) => void,
+): Promise<Server> {
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const url = req.url ?? '';
+    onRequest?.(url);
     const payload = await readBody(req);
     const wantsTools = JSON.stringify(payload).includes('"vault_read"');
+
+    if (control.scenario === 'http-400') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: 'bad request from upstream' } }));
+    }
+    if (control.scenario === 'http-500') {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      return res.end('upstream unavailable');
+    }
+
+    const truncated = control.scenario === 'truncated';
+    const parallel = control.scenario === 'parallel-tools';
 
     /* --- Anthropic: system is top-level, content is a block array --- */
     if (url.startsWith('/v1/messages')) {
@@ -59,6 +83,34 @@ export function startMockProvider(port: number): Promise<Server> {
             : [{ type: 'text', text: 'Hello.' }],
         });
       }
+      if (truncated) {
+        // 200 and headers, then a stream that stops without message_stop.
+        return chunked(
+          res,
+          [
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":11}}}',
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half a sen"}}',
+          ],
+          'text/event-stream',
+        );
+      }
+      if (parallel) {
+        return chunked(
+          res,
+          [
+            'data: {"type":"message_start","message":{"model":"claude-resolved","usage":{"input_tokens":11}}}',
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"vault_read","input":{}}}',
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.md\\"}"}}',
+            'data: {"type":"content_block_stop","index":0}',
+            'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t2","name":"vault_read","input":{}}}',
+            'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"b.md\\"}"}}',
+            'data: {"type":"content_block_stop","index":1}',
+            'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}',
+            'data: {"type":"message_stop"}',
+          ],
+          'text/event-stream',
+        );
+      }
       return chunked(
         res,
         wantsTools
@@ -70,6 +122,7 @@ export function startMockProvider(port: number): Promise<Server> {
               'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"th\\":\\"notes/x.md\\"}"}}',
               'data: {"type":"content_block_stop","index":0}',
               'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}',
+              'data: {"type":"message_stop"}',
             ]
           : [
               'data: {"type":"message_start","message":{"usage":{"input_tokens":11}}}',
@@ -77,6 +130,7 @@ export function startMockProvider(port: number): Promise<Server> {
               'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}',
               'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}}',
               'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":22}}',
+              'data: {"type":"message_stop"}',
             ],
         'text/event-stream',
       );
@@ -104,6 +158,25 @@ export function startMockProvider(port: number): Promise<Server> {
           ],
         });
       }
+      if (truncated) {
+        return chunked(
+          res,
+          ['data: {"choices":[{"delta":{"content":"half a sen"}}]}'],
+          'text/event-stream',
+        );
+      }
+      if (parallel) {
+        return chunked(
+          res,
+          [
+            'data: {"model":"gpt-resolved","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"vault_read","arguments":"{\\"path\\":\\"a.md\\"}"}},{"index":1,"id":"c2","function":{"name":"vault_read","arguments":"{\\"path\\":\\"b.md\\"}"}}]}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+            'data: {"usage":{"prompt_tokens":11,"completion_tokens":9},"choices":[]}',
+            'data: [DONE]',
+          ],
+          'text/event-stream',
+        );
+      }
       return chunked(
         res,
         wantsTools
@@ -130,6 +203,22 @@ export function startMockProvider(port: number): Promise<Server> {
     if (url.includes(':generateContent') || url.includes(':streamGenerateContent')) {
       lastRequest.set('google', payload);
       if (url.includes('streamGenerateContent')) {
+        if (truncated) {
+          return chunked(
+            res,
+            ['data: {"candidates":[{"content":{"parts":[{"text":"half a sen"}]}}]}'],
+            'text/event-stream',
+          );
+        }
+        if (parallel) {
+          return chunked(
+            res,
+            [
+              'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"vault_read","args":{"path":"a.md"}}},{"functionCall":{"name":"vault_read","args":{"path":"b.md"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":9}}',
+            ],
+            'text/event-stream',
+          );
+        }
         return chunked(
           res,
           wantsTools
@@ -169,6 +258,20 @@ export function startMockProvider(port: number): Promise<Server> {
             ? { content: '', tool_calls: [{ function: { name: 'vault_read', arguments: { path: 'a.md' } } }] }
             : { content: 'Hello.' },
         });
+      }
+      if (truncated) {
+        return chunked(res, ['{"message":{"content":"half a sen"}}'], 'application/x-ndjson');
+      }
+      if (parallel) {
+        return chunked(
+          res,
+          [
+            '{"model":"llama-resolved","message":{"content":"","tool_calls":[{"function":{"name":"vault_read","arguments":{"path":"a.md"}}}]}}',
+            '{"message":{"content":"","tool_calls":[{"function":{"name":"vault_read","arguments":{"path":"b.md"}}}]}}',
+            '{"done":true,"done_reason":"stop","prompt_eval_count":11,"eval_count":9}',
+          ],
+          'application/x-ndjson',
+        );
       }
       return chunked(
         res,

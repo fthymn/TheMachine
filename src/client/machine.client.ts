@@ -276,6 +276,7 @@ export class MachineClient {
       'turn.speech',
       'tool.called',
       'tool.result',
+      'room.snapshot',
       'room.updated',
       'dispatch.finished',
     ];

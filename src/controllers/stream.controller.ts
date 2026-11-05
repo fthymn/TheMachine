@@ -15,20 +15,46 @@ const HEARTBEAT_MS = 15_000;
  * upgrade — which matters for a React Native client on a mobile
  * network. A WebSocket gateway can be added later against the same
  * event bus without touching the orchestrator.
+ *
+ * ## Ordering, and the leak it caused
+ *
+ * The first version read the room snapshot *after* `writeHead` and
+ * registered its cleanup handlers after that await. A reliability review
+ * traced the consequence: a client that disconnects during the await —
+ * routine on a mobile network — has already emitted `close` by the time
+ * the handler is attached, so cleanup never ran. Each aborted connection
+ * leaked one event-bus listener and one 15-second interval for the life
+ * of the process, silently, because writes to a destroyed response are
+ * dropped without an error and `setMaxListeners(0)` suppresses the one
+ * warning that would have surfaced it.
+ *
+ * So everything that can fail or await now happens before the response
+ * is committed, and cleanup is registered before anything yields.
  */
 export class StreamController {
   /** GET /api/projects/:id/room/stream */
   async stream(req: Request, res: Response): Promise<void> {
     const projectId = req.params.id;
 
-    // Validate before switching to SSE framing — once headers are sent
-    // as an event stream, an error response can no longer be rendered.
+    // Both of these can throw and both await, so they run while an error
+    // can still be rendered as JSON — once the response is an event
+    // stream, an error envelope would corrupt the framing.
+    let snapshot: RoomEvent;
     try {
       await projectService.getById(projectId);
-    } catch {
-      sendError(res, `Project not found: ${projectId}`, 404);
+      snapshot = {
+        type: 'room.snapshot',
+        projectId,
+        room: await projectService.getRoom(projectId),
+      };
+    } catch (err) {
+      const status = (err as { statusCode?: number }).statusCode ?? 500;
+      sendError(res, err instanceof Error ? err.message : 'Failed to open the room stream', status);
       return;
     }
+
+    // The client may already be gone.
+    if (res.destroyed || req.destroyed) return;
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -39,24 +65,52 @@ export class StreamController {
     });
     res.flushHeaders?.();
 
+    /**
+     * Writes one frame, respecting backpressure.
+     *
+     * A suspended mobile app that has not yet sent FIN accumulates every
+     * delta — one per token, per agent — in the socket's write buffer. So
+     * a stalled consumer loses deltas rather than growing the heap;
+     * everything else is still delivered, because a dropped
+     * `message.created` would leave the client's transcript wrong.
+     */
+    let stalled = false;
     const write = (event: RoomEvent): void => {
-      res.write(`event: ${event.type}\n`);
-      res.write(`data: ${JSON.stringify(event)}\n\n`);
+      if (res.destroyed) return;
+      if (stalled && event.type === 'turn.delta') return;
+
+      const ready = res.write(
+        `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+      );
+      stalled = !ready;
+      if (!ready) res.once('drain', () => (stalled = false));
     };
 
-    // Opening frame so the client knows the stream is live before any
-    // room activity happens.
-    write({ type: 'room.updated', projectId, meta: await projectService.getRoom(projectId) });
-
-    const unsubscribe = roomEvents.subscribe(projectId, write);
-    const heartbeat = setInterval(() => res.write(': ping\n\n'), HEARTBEAT_MS);
-
+    // Registered before the first write, so a disconnect at any point
+    // from here on is cleaned up.
+    let cleanedUp = false;
     const cleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       clearInterval(heartbeat);
       unsubscribe();
     };
+
+    const unsubscribe = roomEvents.subscribe(projectId, write);
+    const heartbeat = setInterval(() => {
+      if (res.destroyed) return cleanup();
+      res.write(': ping\n\n');
+    }, HEARTBEAT_MS);
+
     req.on('close', cleanup);
+    req.on('aborted', cleanup);
+    res.on('close', cleanup);
     res.on('error', cleanup);
+
+    // Sent last so a subscriber is already attached: events published
+    // between writeHead and subscribe would otherwise be lost, and the
+    // snapshot is what a client reconciles against.
+    write(snapshot);
   }
 }
 

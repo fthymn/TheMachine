@@ -7,6 +7,13 @@ export class AppError extends Error {
   constructor(
     message: string,
     public readonly statusCode: number = 500,
+    /**
+     * Detail for the log only, never for the response.
+     *
+     * A provider's error body can carry base URLs and upstream detail; a
+     * client gets the message, an operator gets this.
+     */
+    public readonly context?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'AppError';

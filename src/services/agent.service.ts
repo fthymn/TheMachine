@@ -9,7 +9,7 @@ import { NotFoundError, ValidationError } from '../utils/app-error';
  */
 export class AgentService {
   async create(dto: CreateAgentDTO): Promise<Agent> {
-    this.validateCreate(dto);
+    this.validate(dto, true);
 
     const now = new Date().toISOString();
     const agent: Agent = {
@@ -54,6 +54,7 @@ export class AgentService {
   }
 
   async update(id: EntityId, dto: UpdateAgentDTO): Promise<Agent> {
+    this.validate(dto, false);
     const existing = await this.getById(id);
     const updated: Agent = {
       ...existing,
@@ -69,14 +70,45 @@ export class AgentService {
     if (!removed) throw new NotFoundError('Agent', id);
   }
 
-  private validateCreate(dto: CreateAgentDTO): void {
-    if (!dto.name?.trim()) throw new ValidationError('Agent "name" is required');
-    if (!dto.title?.trim()) throw new ValidationError('Agent "title" is required');
-    if (!dto.modelName?.trim()) throw new ValidationError('Agent "modelName" is required');
-    if (!Object.values(AgentProvider).includes(dto.provider)) {
-      throw new ValidationError(
-        `Invalid provider "${dto.provider}". Allowed: ${Object.values(AgentProvider).join(', ')}`,
-      );
+  /**
+   * Validates a create or a partial update.
+   *
+   * Called from both paths. Previously only `create` validated, so an
+   * update could persist a provider no runtime is registered for, which
+   * failed at dispatch time as a 501 three turns later.
+   */
+  private validate(dto: Partial<CreateAgentDTO>, requireAll: boolean): void {
+    const required: Array<[keyof CreateAgentDTO, string]> = [
+      ['name', 'name'],
+      ['title', 'title'],
+      ['modelName', 'modelName'],
+      // backstory is the agent's system prompt and the column is NOT
+      // NULL: omitting it used to surface as a 500 from the SQLite
+      // binder rather than the 400 the type implies.
+      ['backstory', 'backstory'],
+    ];
+
+    for (const [key, label] of required) {
+      const value = dto[key];
+      if (value === undefined) {
+        if (requireAll) throw new ValidationError(`Agent "${label}" is required`);
+        continue;
+      }
+      if (typeof value !== 'string' || !value.trim()) {
+        throw new ValidationError(`Agent "${label}" must be a non-empty string`);
+      }
+    }
+
+    if (dto.provider !== undefined || requireAll) {
+      if (!Object.values(AgentProvider).includes(dto.provider as AgentProvider)) {
+        throw new ValidationError(
+          `Invalid provider "${dto.provider}". Allowed: ${Object.values(AgentProvider).join(', ')}`,
+        );
+      }
+    }
+
+    if (dto.isActive !== undefined && typeof dto.isActive !== 'boolean') {
+      throw new ValidationError('Agent "isActive" must be a boolean');
     }
   }
 }

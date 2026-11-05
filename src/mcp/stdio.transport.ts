@@ -6,6 +6,9 @@ import {
   JsonRpcResponse,
 } from './mcp.types';
 
+/** Ceiling on un-newlined output from an untrusted server. */
+const MAX_CARRY_BYTES = 1024 * 1024;
+
 /**
  * StdioTransport — runs an MCP server as a child process and speaks
  * newline-delimited JSON-RPC over its stdin/stdout.
@@ -31,11 +34,26 @@ export class StdioTransport implements IMcpTransport {
     private readonly args: string[] = [],
     private readonly extraEnv: Record<string, string> = {},
     private readonly timeoutMs = 30_000,
+    /** How long a server gets to exit on SIGTERM before SIGKILL. */
+    private readonly killGraceMs = 2_000,
   ) {}
 
   async start(): Promise<void> {
     const child = spawn(this.command, this.args, {
-      env: { ...process.env, ...this.extraEnv },
+      // A minimal environment, not the parent's.
+      //
+      // An MCP server is another process, possibly hostile or
+      // compromised; inheriting process.env handed it API_TOKEN, all
+      // four provider keys and LIVEKIT_API_SECRET to read straight out
+      // of its own environment and exfiltrate over its own network
+      // access. No protocol interaction required.
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: process.env.HOME ?? '',
+        LANG: process.env.LANG ?? 'C.UTF-8',
+        TMPDIR: process.env.TMPDIR ?? '/tmp',
+        ...this.extraEnv,
+      },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -50,10 +68,25 @@ export class StdioTransport implements IMcpTransport {
       if (line) console.warn(`[MCP:${this.command}] ${line}`);
     });
 
-    child.on('exit', (code: number | null) =>
-      this.failAll(new Error(`MCP server exited with code ${code}`)),
-    );
-    child.on('error', (err: Error) => this.failAll(err));
+    // `this.child` must be cleared here as well as in close(). Leaving
+    // it set after the process died meant assertStarted() passed, the
+    // next write hit a dead pipe, and the resulting EPIPE — with no
+    // 'error' listener on stdin — became an uncaughtException that took
+    // the whole server down: every room, every SSE subscriber, every
+    // in-flight dispatch.
+    child.on('exit', (code: number | null) => {
+      this.child = null;
+      this.failAll(new Error(`MCP server exited with code ${code}`));
+    });
+    child.on('error', (err: Error) => {
+      this.child = null;
+      this.failAll(err);
+    });
+    // A broken pipe is a normal way for a child to end. It must be
+    // handled, not thrown.
+    child.stdin.on('error', (err: Error) => {
+      this.failAll(new Error(`MCP server stdin failed: ${err.message}`));
+    });
 
     this.child = child;
   }
@@ -78,22 +111,75 @@ export class StdioTransport implements IMcpTransport {
         },
       });
 
+      if (!child.stdin.writable) {
+        this.pending.delete(payload.id);
+        clearTimeout(timer);
+        reject(new Error('MCP server stdin is closed'));
+        return;
+      }
       child.stdin.write(`${JSON.stringify(payload)}\n`);
     });
   }
 
   async notify(payload: JsonRpcNotification): Promise<void> {
-    this.assertStarted().stdin.write(`${JSON.stringify(payload)}\n`);
+    const child = this.assertStarted();
+    if (!child.stdin.writable) return; // nothing is waiting on a notification
+    child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
+  /**
+   * Stops the server.
+   *
+   * A bare kill() was not enough: a server that traps or ignores SIGTERM
+   * — routine for Python servers with their own signal handling, or one
+   * blocked in a syscall — survived as an orphan holding its stdio pipes
+   * for the life of this process, with the transport no longer able to
+   * observe it. So: close stdin, ask politely, then insist.
+   */
   async close(): Promise<void> {
     this.failAll(new Error('MCP transport closed'));
-    this.child?.kill();
+
+    const child = this.child;
     this.child = null;
+    if (!child) return;
+
+    child.stdin.end();
+    child.kill('SIGTERM');
+
+    await new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+
+      const forceTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, this.killGraceMs);
+
+      child.once('exit', () => {
+        clearTimeout(forceTimer);
+        resolve();
+      });
+    });
+
+    // Otherwise a late stdout chunk still reaches consume().
+    child.stdout.removeAllListeners();
+    child.stderr.removeAllListeners();
+    child.stdin.removeAllListeners();
   }
 
   private consume(chunk: string): void {
     this.carry += chunk;
+
+    // A server that emits bytes without a newline — or writes binary to
+    // stdout — would otherwise grow one string until the heap is gone.
+    if (this.carry.length > MAX_CARRY_BYTES) {
+      this.carry = '';
+      this.failAll(
+        new Error(`MCP server emitted over ${MAX_CARRY_BYTES} bytes with no newline`),
+      );
+      void this.close();
+      return;
+    }
+
     const lines = this.carry.split('\n');
     this.carry = lines.pop() ?? '';
 

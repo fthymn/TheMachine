@@ -13,7 +13,10 @@ import { ITool, ToolContext } from './tool.types';
  *      so a hallucinated call becomes feedback the model can correct from
  *      instead of a dead turn.
  *   2. Every execution is bounded by a timeout — a wedged MCP server
- *      must not hold the room's dispatch lock open indefinitely.
+ *      must not hold the room's dispatch lock open indefinitely. The
+ *      timeout stops the room waiting; it cannot cancel work already
+ *      running inside a tool, so a slow tool's late result is discarded
+ *      rather than interrupted.
  *   3. Thrown errors are converted to error results, never propagated.
  */
 export class ToolRegistry {

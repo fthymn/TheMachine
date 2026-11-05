@@ -42,6 +42,14 @@ export function emptyDataset(): MemoryDataset {
 /** Notified after every mutation so a driver can persist the dataset. */
 export type ChangeListener = () => void;
 
+/** Thrown when an update targets a row that no longer exists. */
+export class MissingRowError extends Error {
+  constructor(id: EntityId) {
+    super(`Cannot update a row that does not exist: ${id}`);
+    this.name = 'MissingRowError';
+  }
+}
+
 /**
  * Generic Map-backed CRUD. Returns clones on read so callers cannot
  * mutate stored state by accident — the in-memory driver's one real
@@ -69,6 +77,10 @@ class MemoryRepository<T extends { id: EntityId }> {
   }
 
   async update(id: EntityId, entity: T): Promise<T> {
+    // Refuses to create. The SQL driver's UPDATE matches no row and
+    // changes nothing, so an upsert here made the two drivers disagree
+    // about what updating a deleted entity means.
+    if (!this.items.has(id)) return Promise.reject(new MissingRowError(id));
     this.items.set(id, clone(entity));
     this.onChange();
     return clone(entity);
@@ -105,6 +117,18 @@ export class MemoryTeamRepository
     const found = [...this.items.values()].find((t) => t.projectId === projectId);
     return found ? clone(found) : null;
   }
+
+  async replaceForProject(team: Team): Promise<Team> {
+    // Insert first, then remove the others: a Map write cannot fail
+    // halfway, but keeping the order identical to the SQL driver's keeps
+    // the two observationally the same.
+    this.items.set(team.id, clone(team));
+    for (const [id, existing] of [...this.items.entries()]) {
+      if (existing.projectId === team.projectId && id !== team.id) this.items.delete(id);
+    }
+    this.onChange();
+    return clone(team);
+  }
 }
 
 export class MemoryRoomRepository implements IRoomRepository {
@@ -134,6 +158,10 @@ export class MemoryRoomRepository implements IRoomRepository {
   }
 
   async findRecentMessages(projectId: EntityId, limit: number): Promise<RoomMessage[]> {
+    // slice(-0) is slice(0) — the entire log. SQL's LIMIT 0 returns
+    // none, so without this guard a window configured to zero loaded a
+    // whole transcript on one driver and nothing on the other.
+    if (limit <= 0) return [];
     const log = this.messages.get(projectId) ?? [];
     return log.slice(-limit).map(clone);
   }

@@ -13,7 +13,7 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 134 tests, no external services required
+npm test                 # 263 cases, 414 assertions, no external services
 ```
 
 ```bash
@@ -53,7 +53,8 @@ the-machine/
 │   ├── vault/                 # Obsidian vault bridge, path-escape hardened
 │   ├── memory/                # Vector memory: embeddings, store, recall
 │   ├── livekit/               # Access-token minting (hand-rolled HS256 JWT)
-│   ├── speech/                # Text-to-speech: ISpeechProvider + adapters, clip cache
+│   ├── speech/                # Voice both ways: ISpeechProvider, ISpeechToTextProvider
+│   ├── client/                # Dependency-free typed client for the mobile app
 │   ├── events/                # RoomEventBus — orchestrator → transports
 │   ├── repositories/          # Persistence seam
 │   │   ├── repository.types.ts
@@ -95,6 +96,7 @@ Every response shares one envelope, errors and 404s included:
 | GET | `/api/speech/status` | Which voice providers are usable |
 | POST | `/api/speech` | Synthesize arbitrary text (`{ text, voice? }`) |
 | GET | `/api/speech/:clip` | Raw audio bytes for a clip, immutably cacheable |
+| POST | `/api/projects/:id/room/voice` | Raw audio in, transcript + dispatch out |
 
 `src/contract/api.contract.ts` is the typed version of this table, derived from the domain
 models rather than written by hand — a mobile client copies that one file and gets request
@@ -244,13 +246,59 @@ domain is, and `ValidationError` already maps to 400. The one gap middleware fil
 *shape* of the body: `req.body.content` on an array is `undefined`, and the resulting error
 names a field rather than the real problem.
 
+## What an independent audit found
+
+Three reviewers — security, reliability, and architecture/correctness — read this codebase
+cold, with no knowledge of how it was written. Everything they found is fixed and each fix
+carries a regression test. The ones worth knowing about, because they are the kind of bug
+that passes review and a green suite:
+
+- **A client-supplied vault root made every path check inside the vault vacuous.** Creating a
+  project with `obsidianVaultPath: "/"` turned `vault_read` into arbitrary file read, and
+  `/proc/self/environ` holds every API key this server has. Vault roots are now confined to
+  `VAULT_BASE_DIR`, validated on the request that sets them.
+- **A write followed a symlink at the final path component.** The code realpath'd the parent
+  directory and then wrote to the unresolved target. Combined with the above, and with
+  `.json` being a writable extension, an agent could rewrite `mcp.config.json` — whose
+  entries are handed to `spawn()` — and get arbitrary commands run on the next restart.
+- **Auth failed open unless `NODE_ENV` was exactly `"production"`.** Unset, `prod`,
+  `Production` and `staging` all served the whole API unauthenticated. The default is now
+  inverted: no token means no boot, anywhere, unless `ALLOW_UNAUTHENTICATED=true` is
+  deliberately set.
+- **A stalled provider bricked a room permanently.** The abort timer was cleared when the
+  response *headers* arrived, so stream bodies were read with no deadline at all; a
+  half-open socket left the dispatch lock held and that room returned 409 until a restart.
+- **A stream cut mid-generation was written into the transcript as a success.** Every adapter
+  yielded its result once the line loop ended, without checking that the vendor's terminal
+  event ever arrived — so a half-sentence became the agent's durable message, was spoken
+  aloud, fed to the next agent as context, and summarized into long-term memory.
+- **The tool-iteration cap broke the two vendors it most needed to work on.** Withholding
+  tools on the final round left `tool_use` blocks in the history with no `tools` declared,
+  which Anthropic and Google reject — turning the loop guard into a failed turn. Tools now
+  stay declared and are forbidden with `tool_choice`.
+- **A dead MCP child process could take down the whole server.** The transport kept its
+  reference after `exit`, so the next write hit a dead pipe and the EPIPE — with no handler —
+  became an uncaughtException.
+- **MCP children inherited the full parent environment,** so a compromised server could read
+  every key without any protocol interaction.
+- **One threshold was applied to two incomparable score scales,** which made the advertised
+  keyword fallback inert for any realistic sentence while returning empty indistinguishably
+  from "nothing is stored".
+- **A test was tautological.** The case named "findByIds preserves caller order" called the
+  *service*, which re-sorts — so it passed no matter what either driver returned, while the
+  README cited it as proof the parity suite covered ordering.
+
+Several claims in this file were also false of the code beneath them, and are now either
+implemented or deleted. That category is worth naming: a comment asserting a reason the code
+does not implement is harder to catch than a bug, and more expensive to trust.
+
 ## Testing
 
 ```bash
 npm test
 ```
 
-134 assertions on `node:test`, no test framework and no running services. Notably:
+263 test cases and 414 assertions on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.
@@ -267,13 +315,21 @@ npm test
 - **Speech** checks both vendors' real request shapes (voice in the body vs the URL path),
   the cache actually preventing a second paid call, path-traversal attempts on clip ids, and
   that a dead voice provider degrades to silence rather than a failed turn.
+- **Speech-to-text** asserts the multipart boundary is generated by `fetch` rather than set
+  by hand (doing it by hand fails in a way that looks like malformed audio), the
+  extension-to-decoder mapping, and that silence is an error rather than an empty message.
+- **Request field names** are asserted per vendor — `max_tokens` vs `max_completion_tokens`
+  vs `maxOutputTokens` vs `options.num_predict`. Without this, renaming any of them passed
+  the entire suite while sending a parameter the provider ignores.
+- **The parity suite runs against all three drivers** and asserts at the repository layer,
+  not only through the service that normalizes driver differences away.
 
 ## Roadmap
 
 Delivered: project skeleton · provider adapters · orchestration · persistence · streaming ·
 tool calling · MCP + Obsidian · vector memory · LiveKit tokens · SQLite · API contract ·
-test suite · bearer auth · text-to-speech.
+test suite · bearer auth · text-to-speech · speech-to-text · typed client · an adversarial
+audit and its fixes.
 
-Next: server-side audio publishing once a LiveKit Ingress exists; speech-to-text so the
-operator can talk back; a Postgres/pgvector driver when scale calls for it; the React Native
-client against `src/contract`.
+Next: server-side audio publishing once a LiveKit Ingress exists; a Postgres/pgvector driver
+when scale calls for it; the React Native UI against `src/client`.

@@ -1,5 +1,6 @@
 import { env } from '../../config/env';
 import { AgentProvider } from '../../models';
+import { AppError } from '../../utils/app-error';
 import { BaseRuntime } from '../base.runtime';
 import {
   CompletionRequest,
@@ -94,6 +95,10 @@ export class AnthropicRuntime extends BaseRuntime {
     /** Tool arguments arrive as JSON fragments, keyed by content-block index. */
     const partials = new Map<number, { id: string; name: string; json: string }>();
     const toolCalls: ToolCall[] = [];
+    /** Set by `message_stop`. Without it a mid-stream reset reads as success. */
+    let completed = false;
+    /** The model the provider actually ran, from message_start. */
+    let resolvedModel = request.modelName;
 
     for await (const line of this.postLines(
       `${env.providers.anthropic.baseUrl}/v1/messages`,
@@ -109,6 +114,10 @@ export class AnthropicRuntime extends BaseRuntime {
       switch (event.type) {
         case 'message_start':
           inputTokens = num(event.message?.usage?.input_tokens);
+          // CompletionResult.modelName means "what ran", not "what we
+          // asked for" — and since every room turn streams, the resolved
+          // name was never observed anywhere.
+          if (typeof event.message?.model === 'string') resolvedModel = event.message.model;
           break;
 
         case 'content_block_start':
@@ -152,10 +161,22 @@ export class AnthropicRuntime extends BaseRuntime {
           outputTokens = num(event.usage?.output_tokens) ?? outputTokens;
           break;
 
+        case 'message_stop':
+          completed = true;
+          break;
+
+        case 'error':
+          throw new AppError(
+            `[anthropic] stream error: ${event.error?.message ?? 'unknown'}`,
+            502,
+          );
+
         default:
           break;
       }
     }
+
+    this.assertStreamCompleted(completed);
 
     yield {
       type: 'done',
@@ -163,7 +184,7 @@ export class AnthropicRuntime extends BaseRuntime {
         content: text.trim(),
         toolCalls,
         provider: this.provider,
-        modelName: request.modelName,
+        modelName: resolvedModel,
         usage: { inputTokens, outputTokens },
         finishReason,
         latencyMs: Date.now() - startedAt,
@@ -193,6 +214,9 @@ export class AnthropicRuntime extends BaseRuntime {
         description: t.description,
         input_schema: t.parameters,
       }));
+      // Declared but forbidden, rather than undeclared: dropping `tools`
+      // while tool_use blocks remain in the history is a 400.
+      if (request.toolChoice === 'none') payload.tool_choice = { type: 'none' };
     }
     return payload;
   }
@@ -236,9 +260,17 @@ export class AnthropicRuntime extends BaseRuntime {
   }
 }
 
+/**
+ * True only for a non-empty block list that is all tool results.
+ *
+ * The length check is not redundant: `.every()` on an empty array is
+ * true, which would have merged a tool_result into an unrelated user
+ * message the first time an empty-content message reached here.
+ */
 function isToolResultMessage(message: WireMessage): boolean {
-  return message.content.every(
-    (b) => (b as { type?: string }).type === 'tool_result',
+  return (
+    message.content.length > 0 &&
+    message.content.every((b) => (b as { type?: string }).type === 'tool_result')
   );
 }
 

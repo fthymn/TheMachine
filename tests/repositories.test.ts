@@ -7,12 +7,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { AgentProvider } from '../src/models';
 import { RepositoryContainer } from '../src/repositories/repository.types';
 import { usePersistenceForTests } from '../src/repositories';
+import { JsonSnapshotDriver } from '../src/repositories/memory/json-snapshot.driver';
 import { SqliteDriver } from '../src/repositories/sqlite/sqlite.driver';
 import { migrate } from '../src/repositories/sqlite/schema';
 import {
   MemoryAgentRepository, MemoryProjectRepository, MemoryRoomRepository,
   MemoryTeamRepository, emptyDataset,
 } from '../src/repositories/memory/memory.repositories';
+import { vectorStore } from '../src/memory/memory.store';
 import { agentService } from '../src/services/agent.service';
 import { projectService } from '../src/services/project.service';
 
@@ -35,8 +37,36 @@ function memoryContainer(): RepositoryContainer {
  * round-tripping, null vs undefined, caller-specified ordering, roster
  * order, deterministic transcript ordering, read isolation, cascades.
  */
+/**
+ * The snapshot driver, exercised through the same assertions.
+ *
+ * It was in no test at all: its serialize/deserialize round-trip is the
+ * only place Map reconstruction and the messages tuple shape are
+ * exercised, and the README claimed the parity suite covered all three
+ * drivers. Flushing after every assertion and reloading from disk is
+ * what makes this a real third driver rather than the Map driver with
+ * extra steps.
+ */
+function snapshotContainer(): RepositoryContainer {
+  const file = path.join(
+    os.tmpdir(),
+    `tm-snapshot-${process.pid}-${Math.random().toString(36).slice(2)}`,
+    'state.json',
+  );
+  const driver = new JsonSnapshotDriver(file, 0);
+  const data = emptyDataset();
+  const onChange = (): void => driver.scheduleFlush(data);
+  return {
+    agents: new MemoryAgentRepository(data.agents, onChange),
+    projects: new MemoryProjectRepository(data.projects, onChange),
+    teams: new MemoryTeamRepository(data.teams, onChange),
+    rooms: new MemoryRoomRepository(data.roomMeta, data.messages, onChange),
+  };
+}
+
 const DRIVERS: Array<[string, () => RepositoryContainer]> = [
   ['memory', memoryContainer],
+  ['snapshot', snapshotContainer],
   ['sqlite', () => new SqliteDriver(':memory:').container()],
 ];
 
@@ -52,8 +82,9 @@ for (const [name, build] of DRIVERS) {
     assert.equal(typeof read.isActive, 'boolean', 'not SQLite\'s integer 0');
   });
 
-  test(`[${name}] findByIds preserves caller order and reports gaps`, async () => {
-    usePersistenceForTests(build());
+  test(`[${name}] the service imposes caller order on a batch lookup`, async () => {
+    const container = build();
+    usePersistenceForTests(container);
     const ids: string[] = [];
     for (const n of ['A', 'B', 'C']) {
       ids.push((await agentService.create({
@@ -61,9 +92,96 @@ for (const [name, build] of DRIVERS) {
         provider: AgentProvider.ANTHROPIC, modelName: 'm', isActive: true,
       })).id);
     }
+
     const found = await agentService.getManyByIds([ids[2], ids[0]]);
     assert.deepEqual(found.map((a) => a.name), ['C', 'A'], 'roster order drives turn-taking');
+
+    // Asserted against the repository too, because the service re-sorts
+    // by the caller's array — so this test used to pass no matter what
+    // the driver returned, while its name claimed to cover the driver.
+    const raw = await container.agents.findByIds([ids[2], ids[0]]);
+    assert.equal(raw.length, 2, 'the repository returns the set; order is the service\'s job');
+
     await assert.rejects(() => agentService.getManyByIds([ids[0], 'missing']), /missing/);
+  });
+
+  test(`[${name}] a duplicated agent id is rejected rather than handled differently`, async () => {
+    usePersistenceForTests(build());
+    const agent = await agentService.create({
+      name: 'Opus', title: 't', backstory: 'bs',
+      provider: AgentProvider.ANTHROPIC, modelName: 'm', isActive: true,
+    });
+    const project = await projectService.create({ name: 'P', description: '' });
+
+    // The Map driver stored the agent twice (it then spoke twice per
+    // broadcast); SQL's IN collapsed it and the length check reported a
+    // non-existent agent as missing. Two different wrong answers.
+    await assert.rejects(
+      () => projectService.assignTeam(project.id, { agentIds: [agent.id, agent.id] }),
+      /duplicates/,
+    );
+  });
+
+  test(`[${name}] updating a row that no longer exists fails rather than creating it`, async () => {
+    usePersistenceForTests(build());
+    const agent = await agentService.create({
+      name: 'Opus', title: 't', backstory: 'bs',
+      provider: AgentProvider.ANTHROPIC, modelName: 'm', isActive: true,
+    });
+    await agentService.delete(agent.id);
+
+    // The Map driver upserted and SQL's UPDATE silently matched nothing
+    // while still returning the entity — a write reported that never
+    // happened.
+    await assert.rejects(() => agentService.update(agent.id, { name: 'Ghost' }));
+  });
+
+  test(`[${name}] a window of zero returns nothing on every driver`, async () => {
+    const container = build();
+    usePersistenceForTests(container);
+    const project = await projectService.create({ name: 'P', description: '' });
+    for (let i = 0; i < 3; i++) {
+      await projectService.pushRoomMessage(project.id, {
+        senderId: 'human', senderType: 'human', content: `m-${i}`,
+      });
+    }
+    // slice(-0) is slice(0) — the whole log — while SQL's LIMIT 0
+    // returns none, so a window configured to zero behaved oppositely
+    // per driver.
+    assert.deepEqual(await container.rooms.findRecentMessages(project.id, 0), []);
+  });
+
+  test(`[${name}] reading a room does not create state for it`, async () => {
+    const container = build();
+    usePersistenceForTests(container);
+
+    const room = await projectService.getRoom('never-existed', 10);
+    assert.deepEqual(room.messageHistory, []);
+    // ensureRoom on a read wrote a room_meta row for a project that did
+    // not exist — and the cascade test passed while doing exactly that.
+    assert.equal(await container.rooms.findMeta('never-existed'), null);
+  });
+
+  test(`[${name}] a failed team replacement leaves the previous team intact`, async () => {
+    usePersistenceForTests(build());
+    const first = await agentService.create({
+      name: 'Opus', title: 't', backstory: 'bs',
+      provider: AgentProvider.ANTHROPIC, modelName: 'm', isActive: true,
+    });
+    const project = await projectService.create({ name: 'P', description: '' });
+    const original = await projectService.assignTeam(project.id, { agentIds: [first.id] });
+
+    // Delete-then-create left a window where a failed create destroyed
+    // the old team while the project still pointed at it: getTeam()
+    // returned null, activeAgents was empty, and every dispatch after
+    // that failed with "no active agents" — permanently.
+    await assert.rejects(
+      () => projectService.assignTeam(project.id, { agentIds: [first.id, 'does-not-exist'] }),
+    );
+
+    const team = await projectService.getTeam(project.id);
+    assert.equal(team?.id, original.id, 'the project still has its original team');
+    assert.equal(team?.agents.length, 1);
   });
 
   test(`[${name}] absent optional fields read back as null, not undefined`, async () => {
@@ -150,6 +268,43 @@ for (const [name, build] of DRIVERS) {
   });
 }
 
+test('deleting a project deletes its long-term memory', async () => {
+  usePersistenceForTests(memoryContainer());
+
+  const project = await projectService.create({ name: 'Doomed', description: '' });
+  await vectorStore.upsert({
+    id: 'mem-1', projectId: project.id, kind: 'decision', text: 'We chose SQLite',
+    embedding: null, metadata: {}, createdAt: new Date().toISOString(),
+  });
+  assert.equal((await vectorStore.listByProject(project.id)).length, 1);
+
+  await projectService.delete(project.id);
+
+  // deleteByProject existed, was tested, and was called from nowhere in
+  // src/. A deleted project's summarized conversation stayed in the
+  // index and was reloaded on every boot.
+  assert.equal((await vectorStore.listByProject(project.id)).length, 0);
+});
+
+test('[sqlite] deleted memory does not come back on the next boot', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-mem-'));
+  const file = path.join(dir, 'state.db');
+
+  const first = new SqliteDriver(file);
+  first.saveMemory([{
+    id: 'm1', projectId: 'p1', kind: 'note', text: 'remembered',
+    embedding: null, metadata: {}, createdAt: new Date().toISOString(),
+  }]);
+  // saveMemory is upsert-only, so without a real DELETE the rows
+  // survived a purge and loadMemory() restored them.
+  first.deleteMemoryByProject('p1');
+  first.close();
+
+  const second = new SqliteDriver(file);
+  assert.deepEqual(second.loadMemory(), []);
+  second.close();
+});
+
 test('[sqlite] state survives a separate connection', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-sqlite-'));
   const file = path.join(dir, 'nested', 'the-machine.db');
@@ -160,9 +315,7 @@ test('[sqlite] state survives a separate connection', async () => {
     name: 'Durable Opus', title: 'Architect', backstory: 'bs',
     provider: AgentProvider.GOOGLE, modelName: 'gemini-2.5-pro', isActive: true,
   });
-  const project = await projectService.create({
-    name: 'Durable', description: 'd', obsidianVaultPath: '/vault',
-  });
+  const project = await projectService.create({ name: 'Durable', description: 'd' });
   await projectService.assignTeam(project.id, { agentIds: [agent.id] });
   await projectService.pushRoomMessage(project.id, {
     senderId: 'human', senderType: 'human', content: 'durable message',
@@ -180,7 +333,6 @@ test('[sqlite] state survives a separate connection', async () => {
   const workspace = await projectService.getWorkspace(project.id);
 
   assert.equal(workspace.project.name, 'Durable');
-  assert.equal(workspace.project.obsidianVaultPath, '/vault');
   assert.equal(workspace.team?.agents[0].provider, AgentProvider.GOOGLE);
   assert.equal(workspace.room.messageHistory[0].content, 'durable message');
   assert.equal(workspace.room.isAudioActive, true);
@@ -195,6 +347,49 @@ test('[sqlite] state survives a separate connection', async () => {
   assert.equal(after.length, 1, 'upsert updated rather than duplicating');
   assert.equal(after[0].text, 'Updated');
   second.close();
+});
+
+test('[snapshot] a failed write is retried rather than reported as clean', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-snap-fail-'));
+  // A path whose parent is a file, so mkdir and writeFile both fail.
+  await fs.writeFile(path.join(dir, 'blocker'), 'x');
+  const driver = new JsonSnapshotDriver(path.join(dir, 'blocker', 'state.json'), 0);
+
+  const data = emptyDataset();
+  const warnings: string[] = [];
+  const originalError = console.error;
+  console.error = (msg: unknown) => warnings.push(String(msg));
+  try {
+    driver.scheduleFlush(data);
+    await driver.flush(data);
+    // The earlier version cleared `pending` before writing, so a full
+    // disk silently discarded all state while shutdown reported clean.
+    assert.ok(warnings.some((w) => /will retry/.test(w)), 'the failure is surfaced');
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test('[snapshot] flush waits for a write already in flight', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-snap-'));
+  const file = path.join(dir, 'state.json');
+  const driver = new JsonSnapshotDriver(file, 0);
+
+  const data = emptyDataset();
+  data.projects.set('p1', {
+    id: 'p1', name: 'Pending', description: '', obsidianVaultPath: null,
+    teamId: null, createdAt: '', updatedAt: '',
+  });
+
+  driver.scheduleFlush(data);
+  await driver.flush(data);
+  // A second flush with nothing pending used to return undefined rather
+  // than the in-flight write, so SIGTERM could kill it between
+  // writeFile and rename.
+  await driver.flush(data);
+
+  const written = JSON.parse(await fs.readFile(file, 'utf-8'));
+  assert.equal(written.projects.length, 1);
 });
 
 test('[sqlite] migrations are idempotent', () => {

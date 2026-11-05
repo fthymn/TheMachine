@@ -29,8 +29,9 @@ interface OllamaResponse {
  * live under `options`; tool calls carry no id (synthesized) and their
  * arguments are already an object.
  *
- * This adapter is also where the vector-memory sprint sources its
- * embeddings (/api/embeddings).
+ * Embeddings for long-term memory come from the same Ollama host but a
+ * different module — see memory/ollama.embeddings.ts, which calls
+ * /api/embed.
  */
 export class OllamaRuntime extends BaseRuntime {
   readonly provider = AgentProvider.OLLAMA;
@@ -71,7 +72,10 @@ export class OllamaRuntime extends BaseRuntime {
     let finishReason: string | null = null;
     let inputTokens: number | null = null;
     let outputTokens: number | null = null;
-    let toolCalls: ToolCall[] = [];
+    const toolCalls: ToolCall[] = [];
+    /** Set by the final `done: true` object; a cut stream never sends one. */
+    let completed = false;
+    let resolvedModel = request.modelName;
 
     // Ollama streams bare JSON objects, one per line — no `data:` prefix.
     for await (const line of this.postLines(
@@ -82,6 +86,7 @@ export class OllamaRuntime extends BaseRuntime {
       const chunk = safeParse(line) as OllamaResponse | null;
       if (!chunk) continue;
 
+      if (typeof chunk.model === 'string') resolvedModel = chunk.model;
       const piece = chunk.message?.content;
       if (typeof piece === 'string' && piece) {
         text += piece;
@@ -89,15 +94,20 @@ export class OllamaRuntime extends BaseRuntime {
       }
 
       if (chunk.message?.tool_calls?.length) {
-        toolCalls = this.extractCalls(chunk.message.tool_calls);
+        // Accumulated, not replaced: tool calls split across chunks
+        // would otherwise lose everything but the last batch.
+        toolCalls.push(...this.extractCalls(chunk.message.tool_calls, toolCalls.length));
       }
 
       if (chunk.done) {
+        completed = true;
         finishReason = chunk.done_reason ?? finishReason;
         inputTokens = chunk.prompt_eval_count ?? inputTokens;
         outputTokens = chunk.eval_count ?? outputTokens;
       }
     }
+
+    this.assertStreamCompleted(completed);
 
     yield {
       type: 'done',
@@ -105,7 +115,7 @@ export class OllamaRuntime extends BaseRuntime {
         content: text.trim(),
         toolCalls,
         provider: this.provider,
-        modelName: request.modelName,
+        modelName: resolvedModel,
         usage: { inputTokens, outputTokens },
         finishReason,
         latencyMs: Date.now() - startedAt,
@@ -136,13 +146,13 @@ export class OllamaRuntime extends BaseRuntime {
     return payload;
   }
 
-  private extractCalls(calls: OllamaToolCall[] | undefined): ToolCall[] {
+  private extractCalls(calls: OllamaToolCall[] | undefined, offset = 0): ToolCall[] {
     return (calls ?? []).map((call, i) => {
       const raw = call.function?.arguments;
       const args =
         typeof raw === 'string' ? ((safeParse(raw) as Record<string, unknown>) ?? {}) : (raw ?? {});
       return {
-        id: this.synthesizeCallId(call.function?.name ?? 'tool', i),
+        id: this.synthesizeCallId(call.function?.name ?? 'tool', offset + i),
         name: call.function?.name ?? '',
         arguments: args,
       };

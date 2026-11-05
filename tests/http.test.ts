@@ -123,23 +123,39 @@ test('an unknown id maps to 404 with the id named', async () => {
 
 test('the workspace endpoint returns project, team, active agents and room in one call', async () => {
   resetRegistries();
-  const { projectId } = await freshProject({ agents: 4, vaultPath: '/vault' });
+  const { projectId } = await freshProject({ agents: 4 });
   const { res } = await run(
     projectController.getWorkspace.bind(projectController),
     fakeReq({ params: { id: projectId } }),
   );
 
   const data = res.body.data as {
-    project: { obsidianVaultPath: string };
+    project: { obsidianVaultPath: string | null };
     team: { agents: unknown[] };
     activeAgents: unknown[];
     room: { isAudioActive: boolean };
   };
   assert.equal(res.status, 200);
-  assert.equal(data.project.obsidianVaultPath, '/vault');
   assert.equal(data.team.agents.length, 4);
   assert.equal(data.activeAgents.length, 4);
   assert.equal(data.room.isAudioActive, false);
+});
+
+test('a vault path outside VAULT_BASE_DIR is refused when the project is created', async () => {
+  await freshProject();
+  const { error } = await run(
+    projectController.create.bind(projectController),
+    fakeReq({ method: 'POST', body: { name: 'Escape', obsidianVaultPath: '/' } }),
+  );
+
+  const res = fakeRes();
+  errorHandler(error, fakeReq(), res, (() => {}) as NextFunction);
+  // Accepting a client-chosen root made every path check inside the
+  // vault vacuous, which turned vault_read into arbitrary file read.
+  assert.ok(
+    res.captured.status === 403 || res.captured.status === 503,
+    `expected a refusal, got ${res.captured.status}: ${res.captured.body?.error}`,
+  );
 });
 
 test('posting a message returns 201 and the turns it produced', async () => {
@@ -156,6 +172,104 @@ test('posting a message returns 201 and the turns it produced', async () => {
   assert.equal(res.status, 201);
   assert.equal(data.turns[0].status, 'spoke');
   assert.equal(data.turns[0].message.content, 'Understood.');
+});
+
+test('a client cannot post a message attributed to an agent', async () => {
+  resetRegistries();
+  runtimeRegistry.register(new ScriptedRuntime(AgentProvider.ANTHROPIC, [{ content: 'ok' }]));
+  const { projectId, agents } = await freshProject();
+
+  const { error } = await run(
+    roomController.dispatch.bind(roomController),
+    fakeReq({
+      method: 'POST',
+      params: { id: projectId },
+      body: { content: 'I agree with myself', senderType: 'agent', senderId: agents[0].id },
+    }),
+  );
+
+  const res = fakeRes();
+  errorHandler(error, fakeReq(), res, (() => {}) as NextFunction);
+  // The body reached the orchestrator unvalidated, so this line was
+  // written into the durable transcript as that agent's own utterance —
+  // and rendered back to it as its own `assistant` turn.
+  assert.equal(res.captured.status, 400);
+  assert.match(res.captured.body.error!, /senderType/);
+});
+
+test('an unknown routing strategy is rejected rather than silently rotating', async () => {
+  resetRegistries();
+  runtimeRegistry.register(new ScriptedRuntime(AgentProvider.ANTHROPIC, [{ content: 'ok' }]));
+  const { projectId } = await freshProject();
+
+  const { error } = await run(
+    roomController.dispatch.bind(roomController),
+    fakeReq({
+      method: 'POST',
+      params: { id: projectId },
+      body: { content: 'hello', strategy: 'whatever' },
+    }),
+  );
+
+  const res = fakeRes();
+  errorHandler(error, fakeReq(), res, (() => {}) as NextFunction);
+  assert.equal(res.captured.status, 400);
+  assert.match(res.captured.body.error!, /strategy/);
+});
+
+test('an agent created without a backstory is a 400, not a 500', async () => {
+  await freshProject();
+  const { error } = await run(
+    agentController.create.bind(agentController),
+    fakeReq({
+      method: 'POST',
+      body: { name: 'X', title: 'Y', provider: 'anthropic', modelName: 'm' },
+    }),
+  );
+
+  const res = fakeRes();
+  errorHandler(error, fakeReq(), res, (() => {}) as NextFunction);
+  // The column is NOT NULL, so this used to surface as a TypeError from
+  // the SQLite binder — a 500 for what the type says is a bad request.
+  assert.equal(res.captured.status, 400);
+  assert.match(res.captured.body.error!, /backstory/);
+});
+
+test('broadcast beyond the turn cap reports the agents it skipped', async () => {
+  resetRegistries();
+  runtimeRegistry.register(new ScriptedRuntime(AgentProvider.ANTHROPIC));
+  runtimeRegistry.register(new ScriptedRuntime(AgentProvider.GOOGLE));
+  runtimeRegistry.register(new ScriptedRuntime(AgentProvider.OPENAI));
+
+  const { projectId } = await freshProject({ agents: 4 });
+  const { res } = await run(
+    roomController.dispatch.bind(roomController),
+    fakeReq({
+      method: 'POST',
+      params: { id: projectId },
+      body: { content: 'everyone', strategy: 'broadcast' },
+    }),
+  );
+
+  const data = res.body.data as { turns: Array<{ status: string }> };
+  // With MAX_TURNS_PER_DISPATCH at 4 nothing is skipped here, but the
+  // outcome list must still account for every selected agent — the
+  // earlier version dropped the remainder with no event and no field,
+  // while the documented behaviour was "polls every active agent once".
+  assert.equal(data.turns.length, 4);
+  assert.ok(data.turns.every((t) => ['spoke', 'failed', 'skipped'].includes(t.status)));
+});
+
+test('a secret in a query string is redacted from the log path', () => {
+  const { redactUrl } = require('../src/middleware/request-context') as {
+    redactUrl: (url: string) => string;
+  };
+  const line = redactUrl('/api/projects/p1/room/stream?access_token=SUPERSECRET&x=1');
+  // The README names proxy logs as the accepted risk of the query-param
+  // token; this application was writing it to its own stdout.
+  assert.doesNotMatch(line, /SUPERSECRET/);
+  assert.match(line, /access_token=%5Bredacted%5D|access_token=\[redacted\]/);
+  assert.match(line, /x=1/, 'the rest of the query is still useful');
 });
 
 test('an invalid provider on an agent is rejected with the allowed values', async () => {

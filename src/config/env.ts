@@ -17,6 +17,8 @@ function int(key: string, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+import { AgentProvider } from '../models';
+
 /** Narrows a free-form env value to a known option, falling back loudly. */
 function pick<T extends readonly string[]>(
   value: string,
@@ -32,6 +34,8 @@ function pick<T extends readonly string[]>(
 
 export const env = {
   port: int('PORT', 3000),
+  /** How long shutdown may take before the process exits anyway. */
+  shutdownGraceMs: int('SHUTDOWN_GRACE_MS', 15_000),
   nodeEnv: str('NODE_ENV', 'development'),
 
   /** Provider credentials. Empty string === provider not configured. */
@@ -54,8 +58,16 @@ export const env = {
       baseUrl: str('ELEVENLABS_BASE_URL', 'https://api.elevenlabs.io'),
     },
     ollama: {
-      /** Local runtime needs no key — only a reachable host. */
-      baseUrl: str('OLLAMA_BASE_URL', 'http://localhost:11434'),
+      /**
+       * Local runtime needs no key — only a reachable host.
+       *
+       * No default: with one, isConfigured() could never return false,
+       * so GET /api/runtimes always reported ollama as usable and every
+       * dispatch fired a doomed summarization at localhost. An operator
+       * who runs Ollama sets this; one who does not gets an honest "not
+       * configured".
+       */
+      baseUrl: str('OLLAMA_BASE_URL'),
     },
   },
 
@@ -76,21 +88,56 @@ export const env = {
     maxTurnsPerDispatch: int('MAX_TURNS_PER_DISPATCH', 4),
     /** How many past room messages get fed to an agent as context. */
     contextWindowMessages: int('CONTEXT_WINDOW_MESSAGES', 20),
-    /** Per-request timeout for provider HTTP calls (ms). */
+    /**
+     * Idle timeout for provider calls (ms): how long a request may make
+     * no progress. Re-armed on every streamed chunk.
+     */
     requestTimeoutMs: int('PROVIDER_TIMEOUT_MS', 60_000),
+    /**
+     * Absolute ceiling on one provider call (ms), so a stream that
+     * trickles forever still ends. Without it the idle timeout alone can
+     * be kept alive indefinitely by one byte at a time.
+     */
+    streamDeadlineMs: int('PROVIDER_STREAM_DEADLINE_MS', 10 * 60_000),
+    /** Caps on untrusted provider output, so a malformed stream cannot exhaust the heap. */
+    maxLineBytes: int('PROVIDER_MAX_LINE_BYTES', 1024 * 1024),
+    maxResponseBytes: int('PROVIDER_MAX_RESPONSE_BYTES', 16 * 1024 * 1024),
     /** Default output cap per agent turn. */
     defaultMaxTokens: int('DEFAULT_MAX_TOKENS', 1024),
     /** Max tool round-trips inside a single agent turn before forcing an answer. */
     maxToolIterations: int('MAX_TOOL_ITERATIONS', 5),
   },
 
+  /**
+   * Obsidian vault access.
+   *
+   * A project's vault path arrives over the API, so it is confined to
+   * this base directory. Unset means vault tools stay unavailable: the
+   * alternative — trusting a client-supplied absolute path — is an
+   * arbitrary-file-read primitive handed to a prompt-injected agent.
+   */
+  vault: {
+    baseDir: str('VAULT_BASE_DIR'),
+    /** Caps on model-chosen search arguments. */
+    defaultHits: int('VAULT_DEFAULT_HITS', 20),
+    maxHits: int('VAULT_MAX_HITS', 100),
+    maxFiles: int('VAULT_MAX_FILES', 5_000),
+    maxDepth: int('VAULT_MAX_DEPTH', 12),
+    maxFileBytes: int('VAULT_MAX_FILE_BYTES', 2 * 1024 * 1024),
+  },
+
   /** API authentication. */
   auth: {
-    /**
-     * Shared secret every request must present as a bearer token.
-     * Empty disables auth, which is refused when NODE_ENV=production.
-     */
+    /** Shared secret every request must present as a bearer token. */
     token: str('API_TOKEN'),
+    /** Pre-trim value, so a whitespace-only token can be told from an absent one. */
+    rawToken: process.env.API_TOKEN ?? '',
+    /**
+     * Explicit opt-out for a local development server. The server
+     * refuses to boot without a token unless this is deliberately set —
+     * an unset variable must never be able to open the API.
+     */
+    allowUnauthenticated: str('ALLOW_UNAUTHENTICATED') === 'true',
   },
 
   /** Text-to-speech. */
@@ -144,12 +191,30 @@ export const env = {
     enabled: str('MEMORY_ENABLED', 'true') !== 'false',
     /** Local embeddings keep a room's entire history off third-party servers. */
     embeddingModel: str('EMBEDDING_MODEL', 'nomic-embed-text'),
-    /** Which runtime compresses exchanges into durable notes. */
-    summarizerProvider: str('MEMORY_SUMMARIZER_PROVIDER', 'ollama'),
+    /**
+     * Which runtime compresses exchanges into durable notes.
+     *
+     * Validated rather than cast: an unchecked value meant a typo made
+     * every summarization throw 501 into a catch that only logged, so
+     * long-term memory silently recorded nothing.
+     */
+    summarizerProvider: pick(
+      str('MEMORY_SUMMARIZER_PROVIDER', 'ollama'),
+      ['anthropic', 'openai', 'google', 'ollama'] as const,
+      'ollama',
+    ) as AgentProvider,
     summarizerModel: str('MEMORY_SUMMARIZER_MODEL', 'llama3.2'),
     recallLimit: int('MEMORY_RECALL_LIMIT', 4),
-    /** Below this similarity a "nearest" neighbour is just noise. */
+    /** Below this cosine similarity a "nearest" neighbour is just noise. */
     minScore: Number(str('MEMORY_MIN_SCORE', '0.35')),
+    /**
+     * Threshold for the keyword fallback, whose score is
+     * matched-terms-over-total — a different scale from cosine
+     * similarity, so it needs its own floor. One matched term in three
+     * is a weak but real signal; the cosine threshold applied here made
+     * the fallback unreachable for ordinary sentences.
+     */
+    minKeywordScore: Number(str('MEMORY_MIN_KEYWORD_SCORE', '0.2')),
     timeoutMs: int('MEMORY_TIMEOUT_MS', 15_000),
   },
 

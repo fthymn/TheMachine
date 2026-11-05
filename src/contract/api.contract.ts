@@ -16,6 +16,9 @@ import type {
   Agent,
   AgentProvider,
   ApiResponse,
+  CreateAgentDTO,
+  CreateProjectDTO,
+  CreateTeamDTO,
   EntityId,
   Project,
   RoomMessage,
@@ -23,6 +26,7 @@ import type {
   RoomState,
   TeamWithAgents,
 } from '../models';
+import type { DispatchInput } from '../services/orchestrator.service';
 import type { AccessToken, ParticipantRole } from '../livekit/livekit.types';
 import type { SpeechClip } from '../speech/speech.service';
 import type { SpeechProviderName } from '../speech/speech.types';
@@ -73,33 +77,18 @@ export type {
 /* Request bodies                                                      */
 /* ------------------------------------------------------------------ */
 
-export interface CreateProjectRequest {
-  name: string;
-  description?: string;
-  obsidianVaultPath?: string | null;
-}
-
-export interface AssignTeamRequest {
-  name?: string;
-  agentIds: EntityId[];
-}
-
-export interface CreateAgentRequest {
-  name: string;
-  title: string;
-  backstory: string;
-  provider: AgentProvider;
-  modelName: string;
-  isActive?: boolean;
-}
-
-export interface PostMessageRequest {
-  content: string;
-  senderId?: EntityId;
-  senderType?: RoomMessage['senderType'];
-  /** Defaults to 'directed' server-side. */
-  strategy?: RoutingStrategy;
-}
+/**
+ * Aliases, not copies.
+ *
+ * These were hand-written structural duplicates of the DTOs — identical,
+ * with nothing enforcing it, so adding a field to CreateAgentDTO broke
+ * no build. That is exactly the failure this file's opening comment
+ * claims it exists to prevent, so the claim is now true.
+ */
+export type CreateProjectRequest = CreateProjectDTO;
+export type AssignTeamRequest = CreateTeamDTO;
+export type CreateAgentRequest = CreateAgentDTO;
+export type PostMessageRequest = DispatchInput;
 
 export interface SetAudioRequest {
   isAudioActive: boolean;
@@ -179,6 +168,18 @@ export interface SynthesizeRequest {
   voice?: string;
 }
 
+/**
+ * The envelope as a discriminated union.
+ *
+ * `ApiResponse<T>` types `data` as `T | null` independently of
+ * `success`, so a client had to null-check `data` on every successful
+ * response despite the contract guaranteeing it. Narrowing on `success`
+ * now does the work.
+ */
+export type Result<T> =
+  | { success: true; data: T; error: null; meta?: { timestamp: string } }
+  | { success: false; data: null; error: string; meta?: { timestamp: string } };
+
 /* ------------------------------------------------------------------ */
 /* Endpoint map                                                        */
 /* ------------------------------------------------------------------ */
@@ -225,10 +226,13 @@ export interface ApiEndpoints {
 export type ApiRoute = keyof ApiEndpoints;
 export type RequestBody<R extends ApiRoute> = ApiEndpoints[R]['body'];
 export type ResponsePayload<R extends ApiRoute> = ApiEndpoints[R]['payload'];
-/** The full envelope, for a client that checks `success` before reading `data`. */
-export type Envelope<R extends ApiRoute> = ApiResponse<ResponsePayload<R>>;
+/** The full envelope, narrowing `data` once `success` is checked. */
+export type Envelope<R extends ApiRoute> = Result<ResponsePayload<R>>;
 
 /**
+ * The stream's opening frame is `room.snapshot` (carrying the
+ * transcript); every later room event is `room.updated` (meta only).
+ *
  * GET /api/speech/:clip returns raw audio bytes rather than an
  * envelope, so it has no entry above either: an audio element needs
  * bytes, and base64 in JSON would inflate every clip by a third.

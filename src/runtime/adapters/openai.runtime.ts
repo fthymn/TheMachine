@@ -79,6 +79,14 @@ export class OpenAIRuntime extends BaseRuntime {
 
     /** Streamed tool calls are keyed by their `index`, not their id. */
     const partials = new Map<number, { id: string; name: string; args: string }>();
+    /**
+     * Set by a finish_reason or the [DONE] sentinel. Without it a
+     * mid-stream reset ends the loop normally and a partial reply is
+     * returned as a completed turn.
+     */
+    let completed = false;
+    /** The model the provider actually ran; sent on every chunk. */
+    let resolvedModel = request.modelName;
 
     const payload = this.payload(request, true);
     payload.stream_options = { include_usage: true };
@@ -88,12 +96,19 @@ export class OpenAIRuntime extends BaseRuntime {
       payload,
       this.headers(),
     )) {
+      // sseData() returns null for the [DONE] sentinel, so it is checked
+      // before the payload is unwrapped.
+      if (line === 'data: [DONE]') {
+        completed = true;
+        continue;
+      }
       const raw = this.sseData(line);
       if (!raw) continue;
 
       const chunk = safeParse(raw);
       if (!chunk) continue;
 
+      if (typeof chunk.model === 'string') resolvedModel = chunk.model;
       if (chunk.usage) {
         inputTokens = num(chunk.usage.prompt_tokens) ?? inputTokens;
         outputTokens = num(chunk.usage.completion_tokens) ?? outputTokens;
@@ -101,7 +116,10 @@ export class OpenAIRuntime extends BaseRuntime {
 
       const choice = chunk.choices?.[0];
       if (!choice) continue;
-      finishReason = choice.finish_reason ?? finishReason;
+      if (choice.finish_reason) {
+        finishReason = choice.finish_reason;
+        completed = true;
+      }
 
       const delta = choice.delta ?? {};
       if (typeof delta.content === 'string' && delta.content) {
@@ -127,13 +145,15 @@ export class OpenAIRuntime extends BaseRuntime {
         arguments: parseArgs(partial.args),
       }));
 
+    this.assertStreamCompleted(completed);
+
     yield {
       type: 'done',
       result: {
         content: text.trim(),
         toolCalls,
         provider: this.provider,
-        modelName: request.modelName,
+        modelName: resolvedModel,
         usage: { inputTokens, outputTokens },
         finishReason,
         latencyMs: Date.now() - startedAt,
@@ -155,12 +175,16 @@ export class OpenAIRuntime extends BaseRuntime {
       ],
       stream,
     };
+    // max_completion_tokens is the current field and the one reasoning
+    // models require; those same models reject `temperature`, so it is
+    // only ever sent when a caller set it deliberately.
     if (request.temperature !== undefined) payload.temperature = request.temperature;
     if (request.tools?.length) {
       payload.tools = request.tools.map((t) => ({
         type: 'function',
         function: { name: t.name, description: t.description, parameters: t.parameters },
       }));
+      if (request.toolChoice === 'none') payload.tool_choice = 'none';
     }
     return payload;
   }

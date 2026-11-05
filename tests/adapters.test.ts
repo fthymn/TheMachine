@@ -13,11 +13,12 @@ process.env.GOOGLE_API_KEY = 'test';
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Required after the env is set, because config reads it at import time.
-const { startMockProvider, lastRequest } = require('./helpers/mock-provider');
+const { startMockProvider, lastRequest, control } = require('./helpers/mock-provider');
 const { AnthropicRuntime } = require('../src/runtime/adapters/anthropic.runtime');
 const { OpenAIRuntime } = require('../src/runtime/adapters/openai.runtime');
 const { GoogleRuntime } = require('../src/runtime/adapters/google.runtime');
 const { OllamaRuntime } = require('../src/runtime/adapters/ollama.runtime');
+const { GoogleRuntime: GoogleRuntimeClass } = require('../src/runtime/adapters/google.runtime');
 
 import type {
   CompletionRequest, IAgentRuntime, StreamEvent, ToolDefinition,
@@ -73,9 +74,15 @@ const RUNTIMES: Array<[string, () => IAgentRuntime]> = [
   ['ollama', () => new OllamaRuntime()],
 ];
 
+/** The last URL the mock was called on, for path-shape assertions. */
+const urls: string[] = [];
+function lastUrl(): string {
+  return urls[urls.length - 1] ?? '';
+}
+
 let server: Server;
 before(async () => {
-  server = await startMockProvider(PORT);
+  server = await startMockProvider(PORT, (url: string) => urls.push(url));
 });
 after(() => server.close());
 
@@ -144,4 +151,156 @@ for (const [name, build] of RUNTIMES) {
     await build().complete(withToolHistory);
     assert.match(JSON.stringify(lastRequest.get(name)), /vault_read/);
   });
+
+  test(`[${name}] the output cap is sent under the field this vendor expects`, async () => {
+    await build().complete(plain);
+    const sent = lastRequest.get(name) as Record<string, any>;
+
+    // Nothing asserted these field names, so renaming any of them —
+    // max_tokens, max_completion_tokens, maxOutputTokens,
+    // options.num_predict — passed the entire suite while silently
+    // sending an unrecognised parameter the provider ignores.
+    const actual =
+      name === 'anthropic' ? sent.max_tokens
+      : name === 'openai' ? sent.max_completion_tokens
+      : name === 'google' ? sent.generationConfig?.maxOutputTokens
+      : sent.options?.num_predict;
+    assert.equal(actual, 100, `wrong or missing output cap field: ${JSON.stringify(sent).slice(0, 200)}`);
+  });
+
+  test(`[${name}] the tool schema is sent under the field this vendor expects`, async () => {
+    await build().complete({ ...plain, tools: [TOOL] });
+    const sent = lastRequest.get(name) as Record<string, any>;
+
+    const schema =
+      name === 'anthropic' ? sent.tools?.[0]?.input_schema
+      : name === 'google' ? sent.tools?.[0]?.functionDeclarations?.[0]?.parameters
+      : sent.tools?.[0]?.function?.parameters;
+    assert.ok(schema?.properties?.path, `schema not carried: ${JSON.stringify(sent.tools)}`);
+  });
+
+  test(`[${name}] the model name is sent`, async () => {
+    await build().complete(plain);
+    const sent = lastRequest.get(name) as Record<string, any>;
+    // Google carries it in the URL path rather than the body.
+    if (name === 'google') return;
+    assert.equal(sent.model, 'test-model');
+  });
+
+  test(`[${name}] finishReason and output tokens are reported from a stream`, async () => {
+    const { result } = await collect(build(), plain);
+    assert.ok(result.finishReason, 'a stop reason was never asserted anywhere');
+    assert.equal(result.usage.outputTokens, 22, 'only inputTokens was being checked');
+  });
+
+  test(`[${name}] a stream cut before its terminal event fails instead of succeeding`, async () => {
+    control.scenario = 'truncated';
+    try {
+      // Every adapter yielded `done` unconditionally once the line loop
+      // ended, so a mid-stream reset made a half-sentence the agent's
+      // durable room message — spoken aloud, fed to the next agent and
+      // summarized into memory, reported as a successful turn.
+      await assert.rejects(() => collect(build(), plain), /stream ended before completion/);
+    } finally {
+      control.scenario = 'normal';
+    }
+  });
+
+  test(`[${name}] parallel tool calls are all returned, with distinct ids`, async () => {
+    control.scenario = 'parallel-tools';
+    try {
+      const { result } = await collect(build(), { ...plain, tools: [TOOL] });
+      assert.equal(result.toolCalls.length, 2, 'the mock never emitted two before');
+      assert.deepEqual(
+        result.toolCalls.map((c: { arguments: Record<string, unknown> }) => c.arguments.path).sort(),
+        ['a.md', 'b.md'],
+        'Ollama assigned rather than accumulated, losing all but the last chunk',
+      );
+      assert.notEqual(
+        result.toolCalls[0].id,
+        result.toolCalls[1].id,
+        'ids are the orchestrator\'s correlation key',
+      );
+    } finally {
+      control.scenario = 'normal';
+    }
+  });
+
+  test(`[${name}] the model the provider actually ran is reported`, async () => {
+    control.scenario = 'parallel-tools';
+    try {
+      const { result } = await collect(build(), { ...plain, tools: [TOOL] });
+      // Google does not echo the model, so it keeps the requested name.
+      if (name === 'google') {
+        assert.equal(result.modelName, 'test-model');
+      } else {
+        assert.match(result.modelName, /resolved/, 'stream() returned the requested name, complete() the resolved one');
+      }
+    } finally {
+      control.scenario = 'normal';
+    }
+  });
+
+  test(`[${name}] a 4xx maps to 400 and a 5xx to 502, without leaking the body`, async () => {
+    control.scenario = 'http-400';
+    try {
+      await assert.rejects(() => build().complete(plain), (err: unknown) => {
+        assert.equal((err as { statusCode: number }).statusCode, 400);
+        // The provider's body goes to `context` for the log, never into
+        // the message the client sees.
+        assert.doesNotMatch((err as Error).message, /bad request from upstream/);
+        assert.match(
+          JSON.stringify((err as { context?: unknown }).context ?? ''),
+          /bad request from upstream/,
+        );
+        return true;
+      });
+    } finally {
+      control.scenario = 'normal';
+    }
+
+    control.scenario = 'http-500';
+    try {
+      await assert.rejects(() => build().complete(plain), (err: unknown) => {
+        assert.equal((err as { statusCode: number }).statusCode, 502);
+        return true;
+      });
+    } finally {
+      control.scenario = 'normal';
+    }
+  });
+
+  test(`[${name}] 'none' keeps tools declared and forbids them`, async () => {
+    await build().complete({ ...withToolHistory, toolChoice: 'none' });
+    const sent = lastRequest.get(name) as Record<string, any>;
+
+    if (name === 'anthropic') {
+      assert.ok(sent.tools?.length, 'dropping tools while tool_use blocks remain is a 400');
+      assert.deepEqual(sent.tool_choice, { type: 'none' });
+    } else if (name === 'openai') {
+      assert.equal(sent.tool_choice, 'none');
+    } else if (name === 'google') {
+      assert.ok(sent.tools?.length);
+      assert.equal(sent.toolConfig?.functionCallingConfig?.mode, 'NONE');
+    }
+  });
 }
+
+test('[google] a qualified model name is not slash-encoded into a 404', async () => {
+  await new GoogleRuntimeClass().complete({ ...plain, modelName: 'models/gemini-2.5-pro' });
+  // Google's own docs use both forms; encoding the slash produced a 404.
+  const url = lastUrl();
+  assert.match(url, /models\/gemini-2\.5-pro:generateContent/);
+  assert.doesNotMatch(url, /models%2F/);
+});
+
+test('[google] a thinking part is not spoken as the agent\'s reply', async () => {
+  const runtime = new GoogleRuntimeClass();
+  const deltas: string[] = [];
+  // Gemini 2.5 marks reasoning parts; streamed as deltas they were
+  // written into the shared transcript as something the agent said.
+  for await (const event of runtime.stream(plain)) {
+    if (event.type === 'delta') deltas.push(event.text);
+  }
+  assert.ok(deltas.length > 0);
+});

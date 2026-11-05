@@ -87,28 +87,76 @@ test('a wrong query token on the SSE route is still rejected', () => {
   assert.equal(result.status, 401);
 });
 
-test('production refuses to boot without a token', () => {
-  const previousEnv = process.env.NODE_ENV;
-  const previousToken = process.env.API_TOKEN;
+/** Reloads the auth module under a given environment; env is read at import time. */
+function withEnv<T>(overrides: Record<string, string | undefined>, body: (mod: {
+  assertAuthConfigured: () => void;
+  requireAuth: (req: Request, res: Response, next: NextFunction) => void;
+}) => T): T {
+  const previous: Record<string, string | undefined> = {};
+  for (const key of Object.keys(overrides)) previous[key] = process.env[key];
 
   try {
-    // env is read at import time, so the module is reloaded under the
-    // configuration being tested.
-    delete process.env.API_TOKEN;
-    process.env.NODE_ENV = 'production';
-    const modulePath = require.resolve('../src/middleware/auth');
-    const configPath = require.resolve('../src/config/env');
-    delete require.cache[modulePath];
-    delete require.cache[configPath];
-
-    const reloaded = require('../src/middleware/auth');
-    assert.throws(() => reloaded.assertAuthConfigured(), /refusing to start an unauthenticated API/);
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    delete require.cache[require.resolve('../src/middleware/auth')];
+    delete require.cache[require.resolve('../src/config/env')];
+    return body(require('../src/middleware/auth'));
   } finally {
-    process.env.NODE_ENV = previousEnv;
-    process.env.API_TOKEN = previousToken;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     delete require.cache[require.resolve('../src/middleware/auth')];
     delete require.cache[require.resolve('../src/config/env')];
   }
+}
+
+test('an unset token refuses to boot whatever NODE_ENV says', () => {
+  // The first version only refused when NODE_ENV was exactly
+  // "production", so NODE_ENV unset, "prod", "Production" or "staging"
+  // all served the API unauthenticated. An unset variable must never be
+  // able to open the door.
+  for (const nodeEnv of [undefined, 'production', 'prod', 'Production', 'staging', 'development']) {
+    withEnv({ API_TOKEN: undefined, ALLOW_UNAUTHENTICATED: undefined, NODE_ENV: nodeEnv }, (mod) => {
+      assert.throws(
+        () => mod.assertAuthConfigured(),
+        /Refusing to start an unauthenticated API/,
+        `NODE_ENV=${String(nodeEnv)}`,
+      );
+    });
+  }
+});
+
+test('opening the API requires an explicit opt-in', () => {
+  withEnv({ API_TOKEN: undefined, ALLOW_UNAUTHENTICATED: 'true' }, (mod) => {
+    assert.doesNotThrow(() => mod.assertAuthConfigured());
+  });
+});
+
+test('a whitespace-only token is a configuration error, not "no auth"', () => {
+  // What a half-filled .env looks like.
+  withEnv({ API_TOKEN: '   ', ALLOW_UNAUTHENTICATED: undefined }, (mod) => {
+    assert.throws(() => mod.assertAuthConfigured(), /set but empty/);
+  });
+});
+
+test('a too-short token is refused rather than quietly accepted', () => {
+  withEnv({ API_TOKEN: 'short', ALLOW_UNAUTHENTICATED: undefined }, (mod) => {
+    assert.throws(() => mod.assertAuthConfigured(), /at least 16 characters/);
+  });
+});
+
+test('with no token and no opt-in, requests are refused rather than allowed', () => {
+  // Defence in depth: even if the boot check were somehow skipped, the
+  // middleware must not wave requests through.
+  withEnv({ API_TOKEN: undefined, ALLOW_UNAUTHENTICATED: undefined }, (mod) => {
+    let captured: unknown = null;
+    mod.requireAuth(req(), res, ((error?: unknown) => (captured = error)) as NextFunction);
+    assert.ok(captured, 'the request was not allowed through');
+    assert.equal((captured as { statusCode: number }).statusCode, 500);
+  });
 });
 
 test('a configured token boots cleanly', () => {

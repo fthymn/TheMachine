@@ -1,3 +1,6 @@
+import { promises as fs } from 'fs';
+import path from 'path';
+import os from 'os';
 import { AgentProvider, Agent, RoomMessage } from '../../src/models';
 import { resetPersistenceForTests } from '../../src/repositories';
 import { agentService } from '../../src/services/agent.service';
@@ -87,6 +90,25 @@ export function recordingTool(name = 'test_tool') {
       },
     },
   };
+}
+
+/**
+ * Creates a real vault directory under a real VAULT_BASE_DIR and points
+ * the config at it.
+ *
+ * Vault roots arrive over the API, so they are confined to
+ * VAULT_BASE_DIR — a test that wants a vault has to satisfy the same
+ * check production does, rather than asserting against a path that no
+ * longer resolves.
+ */
+export async function makeConfinedVault(name = 'notes'): Promise<string> {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-base-'));
+  const vault = path.join(base, name);
+  await fs.mkdir(vault, { recursive: true });
+  process.env.VAULT_BASE_DIR = base;
+  // env is read at import time, so the cached module has to be dropped.
+  delete require.cache[require.resolve('../../src/config/env')];
+  return vault;
 }
 
 /** Fresh in-memory persistence plus a one-agent or full-roster project. */

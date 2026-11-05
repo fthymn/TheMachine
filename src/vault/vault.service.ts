@@ -1,5 +1,6 @@
 import { promises as fs } from 'fs';
 import path from 'path';
+import { env } from '../config/env';
 import { AppError } from '../utils/app-error';
 
 export interface VaultSearchHit {
@@ -9,22 +10,47 @@ export interface VaultSearchHit {
 }
 
 /**
- * VaultService — bounded read/write access to a single Obsidian vault
- * directory on the local filesystem.
+ * VaultService — bounded read/write access to a single vault directory.
  *
- * Security posture: agents are untrusted authors of paths. Every path a
- * model supplies is resolved against the vault root and then checked
- * with `realpath`, which collapses `..` segments *and* follows symlinks
- * — a symlinked note pointing at /etc/passwd would pass a naive string
- * prefix check. For files being created (which have no realpath yet) the
- * parent directory is checked instead.
+ * ## Threat model
  *
- * Writes are also restricted by extension: a vault is notes, and letting
- * an agent drop a .sh or .js into a directory the user syncs is a
- * different risk class than letting it write markdown.
+ * Agents are untrusted authors of paths. A prompt-injected agent will
+ * deliberately craft malicious arguments, so every path it supplies is
+ * treated as hostile input rather than a typo.
+ *
+ * A security review found three escapes in the first version of this
+ * file, all of which are closed here and each of which now has a
+ * regression test:
+ *
+ *   1. `resolveForWrite` realpath'd the nearest existing *ancestor* and
+ *      then returned the un-resolved candidate, so a symlink at the
+ *      final component was followed. `writeFile` through it escaped the
+ *      vault entirely — and because `.json` was once a writable
+ *      extension, an agent could rewrite the MCP server config and get
+ *      arbitrary commands spawned on the next restart.
+ *   2. `walk` skipped symlinked *directories* only incidentally
+ *      (`Dirent.isDirectory()` is false for a symlink) while symlinked
+ *      *files* fell straight into the extension branch, so `search` and
+ *      `list` read through them.
+ *   3. `read` applied no extension filter at all, so "a vault is notes"
+ *      constrained writes but not reads.
+ *
+ * The containment that makes the rest meaningful lives one level up, in
+ * VaultProvider: the vault root itself arrives from the API, so it is
+ * confined to VAULT_BASE_DIR before a VaultService is ever constructed.
  */
 export class VaultService {
-  private readonly allowedExtensions = new Set(['.md', '.markdown', '.txt', '.canvas', '.json']);
+  /** Extensions a vault may contain. Applied to reads as well as writes. */
+  private static readonly READABLE = new Set(['.md', '.markdown', '.txt', '.canvas']);
+
+  /**
+   * Writable extensions, deliberately narrower than readable.
+   *
+   * `.json` is excluded: an agent that can write JSON into a directory
+   * the operator syncs can rewrite configuration — the MCP server list
+   * being the worst case, since its entries are handed to spawn().
+   */
+  private static readonly WRITABLE = new Set(['.md', '.markdown', '.txt']);
 
   constructor(private readonly root: string) {}
 
@@ -42,13 +68,32 @@ export class VaultService {
   }
 
   async read(relativePath: string): Promise<string> {
+    this.assertExtension(relativePath, VaultService.READABLE, 'read');
     const target = await this.resolveExisting(relativePath);
+
+    // Reject anything that is not a regular file: a FIFO would block
+    // forever and a device node would read garbage.
+    const stat = await fs.stat(target);
+    if (!stat.isFile()) {
+      throw new AppError(`Not a regular file: ${relativePath}`, 400);
+    }
+    if (stat.size > env.vault.maxFileBytes) {
+      throw new AppError(
+        `${relativePath} is ${stat.size} bytes; the limit is ${env.vault.maxFileBytes}`,
+        413,
+      );
+    }
+
     return fs.readFile(target, 'utf-8');
   }
 
   async write(relativePath: string, content: string): Promise<void> {
     const target = await this.resolveForWrite(relativePath);
     await fs.mkdir(path.dirname(target), { recursive: true });
+    // `flag: 'w'` with O_NOFOLLOW semantics is not portable, so the
+    // symlink check happens in resolveForWrite and is re-checked here
+    // against the final component immediately before writing.
+    await this.assertNotSymlink(target, relativePath);
     await fs.writeFile(target, content, 'utf-8');
   }
 
@@ -56,6 +101,7 @@ export class VaultService {
   async append(relativePath: string, content: string): Promise<void> {
     const target = await this.resolveForWrite(relativePath);
     await fs.mkdir(path.dirname(target), { recursive: true });
+    await this.assertNotSymlink(target, relativePath);
     await fs.appendFile(target, content.endsWith('\n') ? content : `${content}\n`, 'utf-8');
   }
 
@@ -63,24 +109,35 @@ export class VaultService {
   async list(subfolder = ''): Promise<string[]> {
     const start = subfolder ? await this.resolveExisting(subfolder) : this.root;
     const found: string[] = [];
-    await this.walk(start, found);
+    await this.walk(start, found, 0);
     return found.map((abs) => path.relative(this.root, abs)).sort();
   }
 
-  /** Plain substring search across note bodies — no index, bounded by maxHits. */
-  async search(query: string, maxHits = 20): Promise<VaultSearchHit[]> {
+  /**
+   * Plain substring search across note bodies.
+   *
+   * Bounded three ways, because the model chooses the arguments: hits
+   * are clamped to a ceiling the model cannot raise, the walk is depth-
+   * and count-limited, and oversized files are skipped rather than read.
+   */
+  async search(query: string, maxHits = env.vault.defaultHits): Promise<VaultSearchHit[]> {
     if (!query.trim()) throw new AppError('Search query must not be empty', 400);
 
+    const limit = clamp(maxHits, 1, env.vault.maxHits);
     const needle = query.toLowerCase();
     const files: string[] = [];
-    await this.walk(this.root, files);
+    await this.walk(this.root, files, 0);
 
     const hits: VaultSearchHit[] = [];
     for (const file of files) {
-      if (hits.length >= maxHits) break;
+      if (hits.length >= limit) break;
+
+      const stat = await fs.stat(file).catch(() => null);
+      if (!stat?.isFile() || stat.size > env.vault.maxFileBytes) continue;
+
       const body = await fs.readFile(file, 'utf-8').catch(() => '');
       const lines = body.split('\n');
-      for (let i = 0; i < lines.length && hits.length < maxHits; i++) {
+      for (let i = 0; i < lines.length && hits.length < limit; i++) {
         if (lines[i].toLowerCase().includes(needle)) {
           hits.push({
             file: path.relative(this.root, file),
@@ -111,18 +168,15 @@ export class VaultService {
   }
 
   /**
-   * Resolves a path for creation. The file may not exist, so the check
-   * lands on the nearest existing ancestor directory.
+   * Resolves a path for creation.
+   *
+   * The file may not exist, so containment is checked against the
+   * nearest existing ancestor — and then, separately, the final
+   * component is checked for being a symlink. Skipping that second step
+   * is what let a write escape the vault.
    */
   private async resolveForWrite(relativePath: string): Promise<string> {
-    const extension = path.extname(relativePath).toLowerCase();
-    if (!this.allowedExtensions.has(extension)) {
-      throw new AppError(
-        `Refusing to write "${relativePath}": only ${[...this.allowedExtensions].join(', ')} files are allowed in the vault`,
-        400,
-      );
-    }
-
+    this.assertExtension(relativePath, VaultService.WRITABLE, 'write');
     const candidate = this.join(relativePath);
 
     let ancestor = path.dirname(candidate);
@@ -141,12 +195,52 @@ export class VaultService {
       }
     }
 
+    await this.assertNotSymlink(candidate, relativePath);
     return candidate;
   }
 
+  /**
+   * Refuses a final component that is a symlink.
+   *
+   * `lstat` does not follow, which is the whole point: `stat` would
+   * report the target and tell us nothing about the link.
+   */
+  private async assertNotSymlink(target: string, original: string): Promise<void> {
+    try {
+      const stat = await fs.lstat(target);
+      if (stat.isSymbolicLink()) {
+        throw new AppError(
+          `Refusing to write through a symbolic link: ${original}`,
+          403,
+        );
+      }
+      if (!stat.isFile()) {
+        throw new AppError(`Not a regular file: ${original}`, 400);
+      }
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      // ENOENT: the file does not exist yet, which is the normal case.
+    }
+  }
+
+  private assertExtension(relativePath: string, allowed: Set<string>, verb: string): void {
+    const extension = path.extname(relativePath).toLowerCase();
+    if (!allowed.has(extension)) {
+      throw new AppError(
+        `Refusing to ${verb} "${relativePath}": only ${[...allowed].join(', ')} files are allowed`,
+        400,
+      );
+    }
+  }
+
   private join(relativePath: string): string {
-    if (path.isAbsolute(relativePath)) {
+    if (!relativePath || path.isAbsolute(relativePath)) {
       throw new AppError('Vault paths must be relative to the vault root', 400);
+    }
+    // A NUL byte truncates the path at the syscall boundary, so a name
+    // that passes these checks could still open a different file.
+    if (relativePath.includes('\0')) {
+      throw new AppError('Vault paths must not contain null bytes', 400);
     }
     return path.resolve(this.root, relativePath);
   }
@@ -159,17 +253,33 @@ export class VaultService {
     }
   }
 
-  /** Collects note files, skipping Obsidian's own metadata directory. */
-  private async walk(dir: string, out: string[]): Promise<void> {
+  /**
+   * Collects note files, skipping Obsidian's own metadata directory.
+   *
+   * `entry.isFile()` is required rather than merely convenient: a
+   * `Dirent` for a symlink answers false to both isDirectory() and
+   * isFile(), so testing only for directories let symlinked files
+   * through to be read.
+   */
+  private async walk(dir: string, out: string[], depth: number): Promise<void> {
+    if (depth > env.vault.maxDepth || out.length >= env.vault.maxFiles) return;
+
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
+      if (out.length >= env.vault.maxFiles) return;
       if (entry.name.startsWith('.')) continue; // .obsidian, .trash, .git
+
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        await this.walk(full, out);
-      } else if (this.allowedExtensions.has(path.extname(entry.name).toLowerCase())) {
+        await this.walk(full, out, depth + 1);
+      } else if (entry.isFile() && VaultService.READABLE.has(path.extname(entry.name).toLowerCase())) {
         out.push(full);
       }
     }
   }
+}
+
+function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(Math.max(Math.trunc(value), min), max);
 }

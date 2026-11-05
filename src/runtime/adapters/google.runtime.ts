@@ -1,6 +1,7 @@
 import { env } from '../../config/env';
 import { AgentProvider } from '../../models';
 import { BaseRuntime } from '../base.runtime';
+import { AppError } from '../../utils/app-error';
 import {
   CompletionRequest,
   CompletionResult,
@@ -11,11 +12,14 @@ import {
 
 interface GooglePart {
   text?: string;
+  /** Gemini 2.5 marks reasoning parts. They are not the agent's reply. */
+  thought?: boolean;
   functionCall?: { name?: string; args?: Record<string, unknown> };
 }
 
 interface GoogleResponse {
   candidates?: Array<{ content?: { parts?: GooglePart[] }; finishReason?: string }>;
+  promptFeedback?: { blockReason?: string };
   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
 }
 
@@ -48,7 +52,7 @@ export class GoogleRuntime extends BaseRuntime {
     const parts = candidate?.content?.parts ?? [];
 
     return {
-      content: parts.map((p) => p.text ?? '').join('').trim(),
+      content: parts.filter((p) => !p.thought).map((p) => p.text ?? '').join('').trim(),
       toolCalls: this.extractCalls(parts),
       provider: this.provider,
       modelName: request.modelName,
@@ -70,6 +74,8 @@ export class GoogleRuntime extends BaseRuntime {
     let inputTokens: number | null = null;
     let outputTokens: number | null = null;
     const toolCalls: ToolCall[] = [];
+    /** Set by a candidate's finishReason; a truncated stream never has one. */
+    let completed = false;
 
     for await (const line of this.postLines(
       this.url(request.modelName, true),
@@ -85,10 +91,23 @@ export class GoogleRuntime extends BaseRuntime {
       inputTokens = chunk.usageMetadata?.promptTokenCount ?? inputTokens;
       outputTokens = chunk.usageMetadata?.candidatesTokenCount ?? outputTokens;
 
+      if (chunk.promptFeedback?.blockReason) {
+        throw new AppError(
+          `[google] prompt blocked: ${chunk.promptFeedback.blockReason}`,
+          400,
+        );
+      }
+
       const candidate = chunk.candidates?.[0];
-      finishReason = candidate?.finishReason ?? finishReason;
+      if (candidate?.finishReason) {
+        finishReason = candidate.finishReason;
+        completed = true;
+      }
 
       for (const part of candidate?.content?.parts ?? []) {
+        // A thinking part streamed as a delta would be written into the
+        // shared transcript as something the agent said.
+        if (part.thought) continue;
         if (typeof part.text === 'string' && part.text) {
           text += part.text;
           yield { type: 'delta', text: part.text };
@@ -103,6 +122,8 @@ export class GoogleRuntime extends BaseRuntime {
         }
       }
     }
+
+    this.assertStreamCompleted(completed);
 
     yield {
       type: 'done',
@@ -120,9 +141,13 @@ export class GoogleRuntime extends BaseRuntime {
 
   private url(modelName: string, stream: boolean): string {
     const method = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+    // Google's docs use both "gemini-2.5-pro" and "models/gemini-2.5-pro".
+    // Encoding the slash in the qualified form produced a 404, so the
+    // prefix is stripped and only the bare name is encoded.
+    const bare = modelName.replace(/^models\//, '');
     return (
       `${env.providers.google.baseUrl}/v1beta/models/` +
-      `${encodeURIComponent(modelName)}:${method}`
+      `${encodeURIComponent(bare)}:${method}`
     );
   }
 
@@ -155,6 +180,9 @@ export class GoogleRuntime extends BaseRuntime {
           })),
         },
       ];
+      if (request.toolChoice === 'none') {
+        payload.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+      }
     }
     return payload;
   }

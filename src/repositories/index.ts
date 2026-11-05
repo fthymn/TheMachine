@@ -91,12 +91,35 @@ export async function hasExistingData(): Promise<boolean> {
 }
 
 /**
- * Memory records are written outside the repository mutation path, so
- * they would otherwise only reach disk when something else changed.
+ * Persists one memory record.
+ *
+ * Takes the record rather than re-exporting the whole index: the
+ * previous version rewrote every row for each new note, which at a few
+ * thousand records meant megabytes of JSON serialization and thousands
+ * of upserts blocking a synchronous API — after every dispatch.
  */
-export function persistMemory(): void {
+export function persistMemoryRecord(record: MemoryRecord): void {
   if (sqlite) {
-    sqlite.saveMemory(vectorStore.export());
+    sqlite.saveMemoryRecord(record);
+    return;
+  }
+  dataset.vectors = vectorStore.export();
+  snapshot?.scheduleFlush(dataset);
+}
+
+/**
+ * Drops a project's long-term memory from both the index and storage.
+ *
+ * Lives here rather than in MemoryService so deleting a project does not
+ * depend on summarization, embeddings or a provider being reachable: a
+ * delete has to work with Ollama switched off. Removing it from the
+ * index alone was not enough — the SQL path was upsert-only, so the rows
+ * were reloaded on the next boot and a deleted project kept talking.
+ */
+export async function deleteProjectMemory(projectId: string): Promise<void> {
+  await vectorStore.deleteByProject(projectId);
+  if (sqlite) {
+    sqlite.deleteMemoryByProject(projectId);
     return;
   }
   dataset.vectors = vectorStore.export();

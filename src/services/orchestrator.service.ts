@@ -44,7 +44,13 @@ export interface ToolTrace {
 export interface TurnOutcome {
   agentId: EntityId;
   agentName: string;
-  status: 'spoke' | 'failed';
+  /**
+   * 'skipped' exists because broadcast on a roster larger than the turn
+   * cap used to drop the remaining agents with no event, no field and no
+   * warning — while the documented behaviour was "polls every active
+   * agent once".
+   */
+  status: 'spoke' | 'failed' | 'skipped';
   message: RoomMessage | null;
   error: string | null;
   usage: CompletionResult['usage'] | null;
@@ -92,6 +98,22 @@ export class OrchestratorService {
     if (!input.content?.trim()) {
       throw new ValidationError('Message "content" is required');
     }
+
+    // The request body reached here unvalidated, so a client could post
+    // {senderType:'agent', senderId:'<a real agent id>'} and that line
+    // was written into the durable transcript as that agent's own
+    // utterance — and rendered back to it as its own `assistant` turn.
+    // Agents speak through turns, never through this endpoint.
+    if (input.senderType && input.senderType !== 'human') {
+      throw new ValidationError(
+        '"senderType" must be "human" — agent and system messages are not client-writable',
+      );
+    }
+    if (input.strategy && !STRATEGIES.includes(input.strategy)) {
+      throw new ValidationError(
+        `"strategy" must be one of: ${STRATEGIES.join(', ')}`,
+      );
+    }
     if (this.locks.has(projectId)) {
       throw new AppError('A dispatch is already in flight for this room', 409);
     }
@@ -100,6 +122,15 @@ export class OrchestratorService {
     try {
       return await this.runDispatch(projectId, input);
     } finally {
+      // The floor is released here rather than at the end of the turn
+      // loop: a throw anywhere in runDispatch used to leave
+      // activeSpeakerId pinned to whoever was speaking, and no code path
+      // ever cleared it — the room reported someone holding the mic
+      // forever.
+      await projectService
+        .setActiveSpeaker(projectId, null)
+        .then((meta) => roomEvents.publish({ type: 'room.updated', projectId, meta }))
+        .catch(() => undefined);
       this.locks.delete(projectId);
       roomEvents.publish({ type: 'dispatch.finished', projectId });
     }
@@ -111,6 +142,9 @@ export class OrchestratorService {
   ): Promise<DispatchResult> {
     const workspace = await projectService.getWorkspace(projectId);
     const roster = workspace.activeAgents;
+    // Labels come from the full team: a deactivated agent still appears
+    // in the transcript and should keep its name.
+    const everyone = workspace.team?.agents ?? roster;
 
     if (roster.length === 0) {
       throw new ValidationError(
@@ -118,22 +152,26 @@ export class OrchestratorService {
       );
     }
 
-    // 1. Record the inbound message.
+    // 1. Record the inbound message. senderId is informational only —
+    // senderType is pinned to 'human' above, so it cannot impersonate an
+    // agent whatever id is supplied.
     const inbound = await projectService.pushRoomMessage(projectId, {
       senderId: input.senderId ?? 'human',
-      senderType: input.senderType ?? 'human',
+      senderType: 'human',
       content: input.content.trim(),
     });
     roomEvents.publish({ type: 'message.created', projectId, message: inbound });
 
     // 2. Decide who answers. Rotation reads the durable lastSpeakerId so a
     //    failing agent can't hold the floor forever.
-    const speakers = this.selectSpeakers(
+    const selected = this.selectSpeakers(
       roster,
       input.content,
       input.strategy ?? 'directed',
-      (await projectService.getRoom(projectId, 1)).lastSpeakerId,
-    ).slice(0, env.orchestration.maxTurnsPerDispatch);
+      (await projectService.getRoom(projectId, 0)).lastSpeakerId,
+    );
+    const speakers = selected.slice(0, env.orchestration.maxTurnsPerDispatch);
+    const skipped = selected.slice(env.orchestration.maxTurnsPerDispatch);
 
     // 3. Give each speaker the floor, sequentially — the transcript each
     //    agent sees must include what the previous agent just said.
@@ -144,7 +182,22 @@ export class OrchestratorService {
 
     const turns: TurnOutcome[] = [];
     for (const agent of speakers) {
-      turns.push(await this.takeTurn(projectId, agent, roster, memory));
+      turns.push(await this.takeTurn(projectId, agent, roster, memory, everyone));
+    }
+
+    // Reported rather than silently dropped.
+    for (const agent of skipped) {
+      turns.push({
+        agentId: agent.id,
+        agentName: agent.name,
+        status: 'skipped',
+        message: null,
+        error: `Turn cap reached (${env.orchestration.maxTurnsPerDispatch} per dispatch)`,
+        usage: null,
+        latencyMs: null,
+        tools: [],
+        speech: null,
+      });
     }
 
     const meta = await projectService.setActiveSpeaker(projectId, null);
@@ -153,10 +206,11 @@ export class OrchestratorService {
     // Summarize into long-term memory *after* the answer is ready. The
     // operator should not wait on a note being written for a reply they
     // already have.
-    memoryService.rememberInBackground(projectId, [
-      inbound,
-      ...turns.flatMap((t) => (t.message ? [t.message] : [])),
-    ]);
+    memoryService.rememberInBackground(
+      projectId,
+      [inbound, ...turns.flatMap((t) => (t.message ? [t.message] : []))],
+      this.speakerNames(everyone),
+    );
 
     return {
       projectId,
@@ -175,6 +229,7 @@ export class OrchestratorService {
     agent: Agent,
     roster: Agent[],
     memory: string,
+    everyone: Agent[],
   ): Promise<TurnOutcome> {
     await projectService.setActiveSpeaker(projectId, agent.id);
     roomEvents.publish({
@@ -191,7 +246,7 @@ export class OrchestratorService {
         projectId,
         env.orchestration.contextWindowMessages,
       );
-      const messages = buildTranscript(agent, room.messageHistory, this.speakerNames(roster));
+      const messages = buildTranscript(agent, room.messageHistory, this.speakerNames(everyone));
 
       if (messages.length === 0) {
         throw new AppError('No usable conversation context for this turn', 422);
@@ -206,7 +261,13 @@ export class OrchestratorService {
       );
 
       if (!result.content) {
-        throw new AppError('Provider returned an empty response', 502);
+        // The system prompt invites an agent to say nothing when it has
+        // nothing to add, so an empty reply after a completed stream is
+        // an empty turn, not an outage.
+        throw new AppError(
+          'The agent produced no reply. It may have had nothing to add.',
+          422,
+        );
       }
 
       const reply = await projectService.pushRoomMessage(projectId, {
@@ -253,7 +314,20 @@ export class OrchestratorService {
       };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      console.warn(`[Orchestrator] ${agent.name} turn failed: ${reason}`);
+      // The detail stays in the log: a provider's error body can carry
+      // base URLs and upstream internals, and this message is returned
+      // to the client and republished on the room stream.
+      console.warn(
+        JSON.stringify({
+          at: new Date().toISOString(),
+          level: 'warn',
+          event: 'turn.failed',
+          projectId,
+          agent: agent.name,
+          error: reason,
+          detail: err instanceof AppError ? err.context : undefined,
+        }),
+      );
       roomEvents.publish({
         type: 'turn.failed',
         projectId,
@@ -297,22 +371,40 @@ export class OrchestratorService {
     const startedAt = Date.now();
 
     const working = [...messages];
+    /** Text the model produced before each tool call. */
+    const preamble: string[] = [];
 
     for (let iteration = 0; ; iteration++) {
       const lastRound = iteration >= env.orchestration.maxToolIterations;
-      const tools = lastRound ? [] : toolRegistry.definitions();
+      const tools = toolRegistry.definitions();
 
       const result = await this.streamOnce(projectId, agent, {
         systemPrompt,
         messages: working,
         modelName: agent.modelName,
         maxTokens: env.orchestration.defaultMaxTokens,
-        ...(tools.length ? { tools } : {}),
+        // Tools stay declared on the final round and are forbidden
+        // instead. Dropping them while tool_use blocks remain in the
+        // history is rejected by Anthropic and Google, which would turn
+        // the loop guard into a failed turn — the opposite of forcing an
+        // answer.
+        ...(tools.length ? { tools, toolChoice: lastRound ? ('none' as const) : ('auto' as const) } : {}),
       });
 
       if (result.toolCalls.length === 0 || lastRound) {
-        return { result, latencyMs: Date.now() - startedAt };
+        return {
+          result: preamble.length
+            ? { ...result, content: [...preamble, result.content].filter(Boolean).join('\n\n') }
+            : result,
+          latencyMs: Date.now() - startedAt,
+        };
       }
+
+      // Kept, not dropped. This text was already streamed to watching
+      // clients as turn.delta and then thrown away, so an SSE viewer and
+      // a REST caller saw different conversations and re-reading the
+      // room lost text the operator had watched appear.
+      if (result.content) preamble.push(result.content);
 
       // Record what the model asked for, then feed the answers back.
       working.push({
@@ -458,6 +550,8 @@ export class OrchestratorService {
     return names;
   }
 }
+
+const STRATEGIES: RoutingStrategy[] = ['directed', 'round_robin', 'broadcast'];
 
 export const orchestratorService = new OrchestratorService();
 

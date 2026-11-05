@@ -1,5 +1,5 @@
 import { newId } from '../utils/id';
-import { repos } from '../repositories';
+import { deleteProjectMemory, repos } from '../repositories';
 import {
   Project,
   CreateProjectDTO,
@@ -16,6 +16,8 @@ import {
 } from '../models';
 import { agentService } from './agent.service';
 import { NotFoundError, ValidationError } from '../utils/app-error';
+import { vaultProvider } from '../vault/vault.provider';
+
 
 /**
  * WorkspaceView — the aggregated read model the mobile app fetches
@@ -37,12 +39,18 @@ export class ProjectService {
   async create(dto: CreateProjectDTO): Promise<Project> {
     if (!dto.name?.trim()) throw new ValidationError('Project "name" is required');
 
+    // A vault root is a security boundary, so it is validated on the
+    // request that sets it rather than trusted until an agent uses it.
+    const vaultPath = dto.obsidianVaultPath
+      ? await vaultProvider.confine(dto.obsidianVaultPath)
+      : null;
+
     const now = new Date().toISOString();
     const project: Project = {
       id: newId(),
       name: dto.name.trim(),
       description: dto.description?.trim() ?? '',
-      obsidianVaultPath: dto.obsidianVaultPath ?? null,
+      obsidianVaultPath: vaultPath,
       teamId: null,
       createdAt: now,
       updatedAt: now,
@@ -65,12 +73,24 @@ export class ProjectService {
 
   async update(id: EntityId, dto: UpdateProjectDTO): Promise<Project> {
     const existing = await this.getById(id);
+
+    const vaultPath =
+      dto.obsidianVaultPath !== undefined
+        ? dto.obsidianVaultPath
+          ? await vaultProvider.confine(dto.obsidianVaultPath)
+          : null
+        : existing.obsidianVaultPath;
+
     const updated: Project = {
       ...existing,
       ...dto,
+      obsidianVaultPath: vaultPath,
       id: existing.id,
       updatedAt: new Date().toISOString(),
     };
+
+    // The cached VaultService holds the old root.
+    vaultProvider.invalidate(id);
     return repos().projects.update(id, updated);
   }
 
@@ -78,7 +98,12 @@ export class ProjectService {
     const project = await this.getById(id);
     if (project.teamId) await repos().teams.delete(project.teamId);
     await repos().rooms.deleteRoom(id);
+    // Long-term memory is part of the project, not a side cache. Without
+    // this its summarized conversation content stayed in the index and
+    // was reloaded on every boot — a deleted project that kept talking.
+    await deleteProjectMemory(id);
     await repos().projects.delete(id);
+    vaultProvider.invalidate(id);
   }
 
   // ------------------------------------------------------------------
@@ -95,11 +120,19 @@ export class ProjectService {
     if (!dto.agentIds?.length) {
       throw new ValidationError('"agentIds" must be a non-empty array');
     }
+
+    // A duplicated id used to behave differently per driver: the Map
+    // driver stored the agent twice (it then spoke twice per broadcast
+    // and shared one voice slot) while SQL's `IN` collapsed it and the
+    // length check reported a non-existent agent as missing. Rejecting
+    // it outright is the only answer that is the same everywhere.
+    const unique = new Set(dto.agentIds);
+    if (unique.size !== dto.agentIds.length) {
+      throw new ValidationError('"agentIds" must not contain duplicates');
+    }
+
     // Fails fast with 404 if any id is unknown:
     const agents = await agentService.getManyByIds(dto.agentIds);
-
-    // Replace existing team (idempotent re-assignment).
-    if (project.teamId) await repos().teams.delete(project.teamId);
 
     const now = new Date().toISOString();
     const team: Team = {
@@ -111,7 +144,9 @@ export class ProjectService {
       updatedAt: now,
     };
 
-    await repos().teams.create(team);
+    // One transaction, so a failure cannot leave the project pointing at
+    // a team that was already deleted.
+    await repos().teams.replaceForProject(team);
     await repos().projects.update(projectId, {
       ...project,
       teamId: team.id,
@@ -150,11 +185,29 @@ export class ProjectService {
   // Room state
   // ------------------------------------------------------------------
 
-  /** Composes the room read model: meta + a bounded slice of the transcript. */
+  /**
+   * Composes the room read model: meta + a bounded slice of the transcript.
+   *
+   * A read never creates state. The earlier version called ensureRoom,
+   * so reading a deleted project's room wrote a fresh room_meta row for
+   * a project that no longer existed — and a test asserting the
+   * transcript was empty passed while doing exactly that.
+   */
   async getRoom(projectId: EntityId, limit = ROOM_HISTORY_LIMIT): Promise<RoomState> {
-    const meta = await this.ensureRoom(projectId);
+    const meta = await repos().rooms.findMeta(projectId);
     const messageHistory = await repos().rooms.findRecentMessages(projectId, limit);
-    return { ...meta, messageHistory };
+    return {
+      ...(meta
+        ? { ...meta, lastSpeakerId: meta.lastSpeakerId ?? null }
+        : {
+            projectId,
+            activeSpeakerId: null,
+            lastSpeakerId: null,
+            isAudioActive: false,
+            updatedAt: new Date().toISOString(),
+          }),
+      messageHistory,
+    };
   }
 
   /** Appends a message to the room's durable log. */
@@ -220,3 +273,19 @@ export class ProjectService {
 }
 
 export const projectService = new ProjectService();
+
+/**
+ * Clears every room's active speaker.
+ *
+ * Run on shutdown: a dispatch interrupted mid-turn leaves the floor
+ * held, and no other code path clears it — so without this a restart
+ * inherits a room that reports an agent speaking forever.
+ */
+export async function releaseAllFloors(): Promise<void> {
+  const projects = await repos().projects.findAll();
+  await Promise.all(
+    projects.map((project) =>
+      projectService.setActiveSpeaker(project.id, null).catch(() => undefined),
+    ),
+  );
+}

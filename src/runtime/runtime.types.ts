@@ -73,6 +73,15 @@ export interface CompletionRequest {
   temperature?: number;
   /** Tools the model may call this turn. Omitted or empty = no tools. */
   tools?: ToolDefinition[];
+  /**
+   * Whether the model may call them.
+   *
+   * 'none' is not the same as omitting `tools`. Anthropic and Google
+   * reject a request whose history still contains tool_use/tool_result
+   * blocks when no tools are declared — so the iteration cap cannot work
+   * by dropping `tools`; it has to declare them and forbid their use.
+   */
+  toolChoice?: 'auto' | 'none';
 }
 
 /** Normalized token accounting — null when a provider doesn't report it. */

@@ -21,10 +21,13 @@ export class JsonSnapshotDriver {
   private timer: NodeJS.Timeout | null = null;
   private writing: Promise<void> = Promise.resolve();
   private pending = false;
+  /** When the current pending batch started, for the max-wait ceiling. */
+  private firstPendingAt: number | null = null;
 
   constructor(
     private readonly filePath: string,
     private readonly debounceMs = 250,
+    private readonly maxWaitMs = 5_000,
   ) {}
 
   /** Loads a previous snapshot, or returns an empty dataset. */
@@ -42,20 +45,41 @@ export class JsonSnapshotDriver {
     }
   }
 
-  /** Schedules a debounced write. Safe to call on every mutation. */
+  /**
+   * Schedules a debounced write. Safe to call on every mutation.
+   *
+   * The debounce has a ceiling: re-arming unconditionally meant a steady
+   * stream of mutations closer together than the debounce window starved
+   * the write indefinitely — exactly what a busy room produces.
+   */
   scheduleFlush(dataset: MemoryDataset): void {
     this.pending = true;
+    if (this.firstPendingAt === null) this.firstPendingAt = Date.now();
+
+    if (Date.now() - this.firstPendingAt >= this.maxWaitMs) {
+      void this.flush(dataset);
+      return;
+    }
+
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => void this.flush(dataset), this.debounceMs);
   }
 
-  /** Forces an immediate write — used on shutdown. */
+  /**
+   * Forces an immediate write — used on shutdown.
+   *
+   * Returns the in-flight write rather than undefined when nothing is
+   * pending. The earlier version returned immediately in that case, so
+   * SIGTERM during a debounced write let `process.exit(0)` kill it
+   * between writeFile and rename: the snapshot kept the previous version
+   * and a stray .tmp was left behind, while shutdown reported clean.
+   */
   async flush(dataset: MemoryDataset): Promise<void> {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    if (!this.pending) return;
+    if (!this.pending) return this.writing;
     this.pending = false;
 
     // Chain onto the previous write so flushes never overlap.
@@ -70,9 +94,14 @@ export class JsonSnapshotDriver {
       await fs.mkdir(path.dirname(this.filePath), { recursive: true });
       await fs.writeFile(tmp, JSON.stringify(serialize(dataset), null, 2), 'utf-8');
       await fs.rename(tmp, this.filePath);
+      this.firstPendingAt = null;
     } catch (err) {
-      // Persistence failure must never take the room down.
-      console.error(`[Snapshot] Write failed: ${message(err)}`);
+      // Persistence failure must never take the room down — but it must
+      // not look like success either. Re-marking the batch pending means
+      // the next mutation or the shutdown flush retries it, rather than
+      // a full disk silently discarding all state.
+      this.pending = true;
+      console.error(`[Snapshot] Write failed, will retry: ${message(err)}`);
     }
   }
 }

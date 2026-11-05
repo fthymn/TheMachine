@@ -25,7 +25,12 @@ export function requestLogger(req: Request, res: Response, next: NextFunction): 
         at: new Date().toISOString(),
         requestId,
         method: req.method,
-        path: req.originalUrl,
+        // originalUrl carries the query string, and the SSE route accepts
+        // the bearer token there because EventSource cannot set headers.
+        // Logging it put the shared secret in plaintext into this
+        // application's own stdout — the README names *proxy* logs as the
+        // accepted risk, and then the app did it itself.
+        path: redactUrl(req.originalUrl),
         status: res.statusCode,
         ...(isStream ? { stream: true } : { durationMs: Date.now() - startedAt }),
       }),
@@ -46,6 +51,23 @@ export function requestLogger(req: Request, res: Response, next: NextFunction): 
  * there is no schema library here: the one gap was the shape of the
  * envelope, not the fields inside it.
  */
+/** Query parameters whose values must never reach a log. */
+const SECRET_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey']);
+
+/** Keeps the path and the shape of the query, drops secret values. */
+export function redactUrl(url: string): string {
+  const split = url.indexOf('?');
+  if (split < 0) return url;
+
+  const path = url.slice(0, split);
+  const params = new URLSearchParams(url.slice(split + 1));
+  for (const key of [...params.keys()]) {
+    if (SECRET_PARAMS.has(key.toLowerCase())) params.set(key, '[redacted]');
+  }
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
+}
+
 export function requireJsonObject(req: Request, _res: Response, next: NextFunction): void {
   if (req.method !== 'POST' && req.method !== 'PATCH' && req.method !== 'PUT') {
     return next();

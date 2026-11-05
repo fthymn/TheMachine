@@ -1,6 +1,7 @@
 import { NextFunction, Request, Response } from 'express';
 import { AppError } from '../utils/app-error';
 import { sendError } from '../utils/api-response';
+import { redactUrl } from './request-context';
 
 /** 404 for unknown routes — keeps the JSON envelope consistent. */
 export function notFoundHandler(req: Request, res: Response): void {
@@ -23,6 +24,20 @@ export function errorHandler(
   }
 
   if (err instanceof AppError) {
+    // The message goes to the client; `context` never does — it holds the
+    // upstream detail that produced it.
+    if (err.context) {
+      console.warn(
+        JSON.stringify({
+          at: new Date().toISOString(),
+          level: 'warn',
+          requestId: (req as Request & { requestId?: string }).requestId ?? null,
+          path: redactUrl(req.originalUrl),
+          error: err.message,
+          detail: err.context,
+        }),
+      );
+    }
     sendError(res, err.message, err.statusCode);
     return;
   }
@@ -34,7 +49,7 @@ export function errorHandler(
       at: new Date().toISOString(),
       level: 'error',
       requestId: (req as Request & { requestId?: string }).requestId ?? null,
-      path: req.originalUrl,
+      path: redactUrl(req.originalUrl),
       error: err instanceof Error ? err.message : String(err),
       stack: err instanceof Error ? err.stack : undefined,
     }),

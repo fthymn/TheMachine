@@ -1,6 +1,6 @@
 import { promises as fs } from 'fs';
 import path from 'path';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { env } from '../config/env';
 import { Agent, EntityId } from '../models';
 import { AppError } from '../utils/app-error';
@@ -66,7 +66,14 @@ export class SpeechService {
    */
   voiceFor(agent: Agent, roster: Agent[]): string {
     const voices = speechRegistry.get(env.speech.provider).defaultVoices();
-    const index = Math.max(0, roster.findIndex((a) => a.id === agent.id));
+    const index = roster.findIndex((a) => a.id === agent.id);
+
+    // An agent outside the roster used to collapse to index 0 — the
+    // first agent's voice — which is precisely the "two agents sound
+    // alike" failure this method exists to prevent. A hash of its id
+    // gives it a stable voice of its own instead.
+    if (index < 0) return voices[hashToIndex(agent.id, voices.length)];
+
     return voices[index % voices.length];
   }
 
@@ -159,8 +166,13 @@ export class SpeechService {
     const target = this.cachePath(id, format);
     try {
       await fs.mkdir(path.dirname(target), { recursive: true });
-      // Temp file then rename, so a client never reads a half-written clip.
-      const temp = `${target}.tmp`;
+      // Temp file then rename, so a client never reads a half-written
+      // clip. The temp name is unique per write: it used to be derived
+      // from the content-addressed target, so two rooms synthesizing the
+      // same line — the repetition this cache exists for — wrote to one
+      // temp path and could rename a spliced file into place, cached
+      // permanently behind an immutable URL.
+      const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
       await fs.writeFile(temp, audio);
       await fs.rename(temp, target);
     } catch (err) {
@@ -181,6 +193,16 @@ export class SpeechService {
 }
 
 export const speechService = new SpeechService();
+
+/** Stable, well-distributed index from an id (FNV-1a). */
+function hashToIndex(value: string, buckets: number): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash % buckets;
+}
 
 function clipId(input: {
   text: string;

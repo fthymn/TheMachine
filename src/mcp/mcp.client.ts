@@ -19,6 +19,16 @@ import {
  * Discovered tools are namespaced `<server>__<tool>` so two servers that
  * both expose `search` don't collide, and so a disconnecting server can
  * have all of its tools withdrawn by prefix.
+ *
+ * ## Scoping, and its limit
+ *
+ * One client serves every project, and the room scope is passed with
+ * each call as `_meta`. A server that reads it can isolate per project;
+ * a server that ignores it cannot be made to. So an MCP server shared
+ * across projects is as isolated as that server chooses to be — unlike
+ * the built-in vault and memory tools, which enforce the scope here.
+ * Deployments that need hard isolation should run one server per
+ * project, which this class supports by construction.
  */
 export class McpClient {
   private transport: IMcpTransport | null = null;
@@ -82,11 +92,25 @@ export class McpClient {
     const client = this;
     return {
       definition,
-      async execute(args: Record<string, unknown>, _ctx: ToolContext): Promise<ToolExecution> {
+      async execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolExecution> {
         try {
           const result = (await client.call('tools/call', {
             name: descriptor.name,
+            // The room scope travels with the call.
+            //
+            // It used to be discarded, so one process-wide server served
+            // every project: the built-in vault and memory tools scope by
+            // ctx.projectId, but an MCP-backed tool operated on whatever
+            // the model named, across projects. A server that honours
+            // `_meta` can now scope itself; one that ignores it is no
+            // worse off than before, and the limitation is documented
+            // rather than invisible.
             arguments: args,
+            _meta: {
+              'the-machine/projectId': ctx.projectId,
+              'the-machine/agentId': ctx.agentId,
+              'the-machine/agentName': ctx.agentName,
+            },
           })) as McpCallResult;
 
           return {

@@ -3,7 +3,6 @@ import { IEmbeddingProvider } from './vector.types';
 
 interface OllamaEmbedResponse {
   embeddings?: number[][];
-  embedding?: number[];
 }
 
 /**
@@ -43,9 +42,13 @@ export class OllamaEmbeddingProvider implements IEmbeddingProvider {
 
       const data = (await response.json()) as OllamaEmbedResponse;
 
-      // /api/embed returns `embeddings`; the older /api/embeddings returned a
-      // single `embedding`. Accept both so an older Ollama still works.
-      const vectors = data.embeddings ?? (data.embedding ? [data.embedding] : null);
+      // /api/embed returns `embeddings`. The single-vector `embedding`
+      // field belongs to the older /api/embeddings endpoint, which takes
+      // a different request shape (`prompt`, not `input`) — so reading
+      // it here was dead code claiming a compatibility this adapter does
+      // not provide. An Ollama too old for /api/embed returns 404 and is
+      // handled above.
+      const vectors = data.embeddings ?? null;
       if (!vectors || vectors.length !== texts.length) {
         console.warn('[Memory] Embedding response shape unexpected — skipping');
         return null;

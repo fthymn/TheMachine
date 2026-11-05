@@ -112,7 +112,11 @@ test('the tool loop feeds results back and writes only the final answer to the r
     runtime.seen[1].messages.some((m) => m.role === 'tool' && m.content.includes('result(')),
     'tool result reached the model',
   );
-  assert.equal(result.turns[0].message?.content, 'Dosyada JWT stratejisi yazıyor.');
+  // The preamble is kept, not dropped: it was already streamed to
+  // watching clients as turn.delta, so discarding it meant an SSE viewer
+  // and a REST caller saw different conversations.
+  assert.match(result.turns[0].message!.content, /Bakıyorum\./);
+  assert.match(result.turns[0].message!.content, /Dosyada JWT stratejisi yazıyor\./);
 
   // Tool chatter must not pollute the shared transcript.
   const room = await projectService.getRoom(projectId);
@@ -162,25 +166,55 @@ test('a hallucinated tool name lists the real tools instead of killing the turn'
   assert.match(feedback.content, /vault_read/, 'the model is told what it can actually call');
 });
 
-test('the iteration cap withholds tools so a looping model must answer', async () => {
+test('the iteration cap forbids tools on the final round so a looping model must answer', async () => {
   resetRegistries();
   toolRegistry.register(recordingTool('vault_read').tool);
 
   const runtime = new ScriptedRuntime(
     AgentProvider.ANTHROPIC,
     Array.from({ length: 20 }, () => ({
-      content: 'tekrar',
+      content: 'again',
       toolCalls: [{ id: 'c', name: 'vault_read', arguments: { path: 'x.md' } }],
     })),
   );
   runtimeRegistry.register(runtime);
 
   const { projectId } = await freshProject();
-  const result = await orchestratorService.dispatch(projectId, { content: 'sonsuz döngü' });
+  const result = await orchestratorService.dispatch(projectId, { content: 'infinite loop' });
 
-  assert.ok(runtime.seen.length <= 6, `stopped at the cap, not ${runtime.seen.length}`);
-  assert.deepEqual(runtime.seen[runtime.seen.length - 1].tools, undefined);
+  // Exactly the cap: an inequality would pass a regression that broke
+  // the loop after a single call.
+  assert.equal(runtime.seen.length, 6, 'maxToolIterations (5) + the forced final answer');
+
+  const final = runtime.seen[runtime.seen.length - 1];
+  // Tools stay declared and are forbidden instead. Dropping `tools`
+  // while tool_use blocks remain in the history is rejected by Anthropic
+  // and Google, which turned this safeguard into a failed turn.
+  assert.ok(final.tools?.length, 'tools remain declared on the final round');
+  assert.equal(final.toolChoice, 'none', 'and are forbidden rather than removed');
+  assert.ok(
+    final.messages.some((m) => m.role === 'tool'),
+    'the history still carries tool results, which is why tools cannot simply be dropped',
+  );
+
   assert.equal(result.turns[0].status, 'spoke');
+});
+
+test('earlier rounds are allowed to call tools', async () => {
+  resetRegistries();
+  toolRegistry.register(recordingTool('vault_read').tool);
+  runtimeRegistry.register(
+    new ScriptedRuntime(AgentProvider.ANTHROPIC, [
+      { content: 'Reading.', toolCalls: [{ id: 'c1', name: 'vault_read', arguments: { path: 'a.md' } }] },
+      { content: 'Found it.' },
+    ]),
+  );
+
+  const { projectId } = await freshProject();
+  await orchestratorService.dispatch(projectId, { content: 'read the note' });
+
+  const runtime = runtimeRegistry.get(AgentProvider.ANTHROPIC) as unknown as ScriptedRuntime;
+  assert.equal(runtime.seen[0].toolChoice, 'auto');
 });
 
 test('a dispatch publishes turn, tool and message events in order', async () => {

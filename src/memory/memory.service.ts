@@ -1,10 +1,10 @@
 import { newId } from '../utils/id';
 import { env } from '../config/env';
-import { AgentProvider, EntityId, RoomMessage } from '../models';
+import { EntityId, RoomMessage } from '../models';
 import { runtimeRegistry } from '../runtime/runtime.registry';
 import { embeddingProvider } from './ollama.embeddings';
 import { vectorStore } from './memory.store';
-import { persistMemory } from '../repositories';
+import { persistMemoryRecord } from '../repositories';
 import { MemoryHit, MemoryKind, MemoryRecord } from './vector.types';
 
 /**
@@ -18,8 +18,11 @@ import { MemoryHit, MemoryKind, MemoryRecord } from './vector.types';
  *     A compressed note per exchange is what is worth keeping.
  *
  * Nothing here is allowed to break a room. Summarization runs after the
- * reply has already been returned, embedding failures degrade to
- * keyword search, and every public method swallows its own errors.
+ * reply has already been returned, embedding failures degrade to keyword
+ * search, and `recall` and `rememberInBackground` swallow their own
+ * errors. `store` is the exception and propagates: its only caller that
+ * is not already inside a catch is the memory tool, where a failure
+ * should reach the model as a tool error rather than be hidden.
  */
 export class MemoryService {
   get enabled(): boolean {
@@ -33,18 +36,29 @@ export class MemoryService {
    * making the operator wait on a summarization round-trip after the
    * agents have already answered is latency with nothing to show for it.
    */
-  rememberInBackground(projectId: EntityId, messages: RoomMessage[]): void {
+  rememberInBackground(
+    projectId: EntityId,
+    messages: RoomMessage[],
+    speakerNames?: Map<string, string>,
+  ): void {
     if (!this.enabled) return;
-    void this.remember(projectId, messages).catch((err) =>
+    void this.remember(projectId, messages, speakerNames).catch((err) =>
       console.warn(`[Memory] remember failed: ${message(err)}`),
     );
   }
 
-  async remember(projectId: EntityId, messages: RoomMessage[]): Promise<MemoryRecord | null> {
+  async remember(
+    projectId: EntityId,
+    messages: RoomMessage[],
+    speakerNames?: Map<string, string>,
+  ): Promise<MemoryRecord | null> {
     if (!this.enabled || messages.length === 0) return null;
 
+    // Names, not ids. Without the map every durable note attributed its
+    // decisions to `agent:9f3a-…`, which is useless to the next session
+    // — and the caller already has the map that labels the transcript.
     const transcript = messages
-      .map((m) => `${m.senderType}:${m.senderId}: ${m.content}`)
+      .map((m) => `${speakerNames?.get(m.senderId) ?? m.senderType}: ${m.content}`)
       .join('\n');
 
     const summary = await this.summarize(transcript);
@@ -70,15 +84,17 @@ export class MemoryService {
       projectId,
       kind,
       text,
-      // A record with no embedding is still kept: keyword search can
-      // reach it, and it can be re-embedded later.
+      // A record with no embedding is still kept so keyword search can
+      // reach it. There is no backfill: a record written while Ollama was
+      // down stays keyword-only until it is stored again.
       embedding: vectors?.[0] ?? null,
+      embeddingModel: vectors?.[0] ? embeddingProvider.model : null,
       metadata,
       createdAt: new Date().toISOString(),
     };
 
     const saved = await vectorStore.upsert(record);
-    persistMemory();
+    persistMemoryRecord(saved);
     return saved;
   }
 
@@ -110,8 +126,16 @@ export class MemoryService {
       // missed. Term overlap is a weaker signal than semantic distance
       // but a real one, and it is the difference between recalling a
       // decision and re-litigating it.
+      //
+      // Its own threshold, because the two scores are not comparable:
+      // cosine similarity on one path, matched-terms-over-total on the
+      // other. Reusing the cosine threshold (0.35) meant a ten-word
+      // operator sentence needed four of its terms present in a
+      // three-sentence note — so the advertised fallback was inert for
+      // exactly the queries this system receives, and returned [] in a
+      // way indistinguishable from "no memory exists".
       return (await vectorStore.keywordSearch(projectId, query, limit)).filter(
-        (hit) => hit.score >= env.memory.minScore,
+        (hit) => hit.score >= env.memory.minKeywordScore,
       );
     } catch (err) {
       console.warn(`[Memory] recall failed: ${message(err)}`);
@@ -140,10 +164,8 @@ export class MemoryService {
    * than consuming a stream to discard the deltas.
    */
   private async summarize(transcript: string): Promise<string | null> {
-    const provider = env.memory.summarizerProvider as AgentProvider;
-
     try {
-      const runtime = runtimeRegistry.get(provider);
+      const runtime = runtimeRegistry.get(env.memory.summarizerProvider);
       if (!runtime.isConfigured()) return null;
 
       const result = await runtime.complete({

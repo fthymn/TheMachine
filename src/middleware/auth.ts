@@ -14,48 +14,84 @@ import { AppError } from '../utils/app-error';
  * ceremony, and every route would still end up checking the same thing.
  * When multi-tenancy arrives, this middleware is where it goes.
  *
- * Three details are not optional:
+ * ## Why this fails closed by default
+ *
+ * The first version of this file disabled auth whenever API_TOKEN was
+ * unset and only refused to boot when NODE_ENV was exactly the string
+ * "production". A security review found the hole: NODE_ENV unset, or
+ * "prod", "Production" or "staging" — all routine in containers — served
+ * the entire API unauthenticated behind a single console warning.
+ *
+ * So the default is inverted. No token means no boot, anywhere, unless
+ * the operator explicitly opts out with ALLOW_UNAUTHENTICATED=true. An
+ * environment variable nobody set cannot open the door; only one
+ * somebody deliberately wrote can.
+ *
+ * Three further details are not optional:
  *   1. Comparison is timing-safe. A plain `===` returns faster the
  *      earlier it finds a mismatched byte, which leaks the secret one
  *      character at a time to anyone willing to measure.
- *   2. Production fails closed. An unset token disables auth, which is
- *      convenient in development and catastrophic in production, so
- *      NODE_ENV=production without a token refuses to boot rather than
- *      serving an open API.
+ *   2. A whitespace-only token is a configuration error, not "no auth".
+ *      It is what a half-filled .env looks like.
  *   3. The SSE endpoint also accepts the token as a query parameter,
  *      because the browser EventSource API cannot set headers. That is a
- *      real weakening — query strings land in proxy and server logs —
- *      so it is confined to that one route.
+ *      real weakening — query strings land in proxy logs — so it is
+ *      confined to that one route, and this application redacts it from
+ *      its own logs.
  */
 
 /** Paths reachable without a token. Health is for infrastructure probes. */
 const PUBLIC_PATHS = new Set(['/api/health']);
 
+/** Minimum length for a secret to be worth calling one. */
+const MIN_TOKEN_LENGTH = 16;
+
 /**
- * Called at boot. Throws rather than letting an unauthenticated API
- * start in production.
+ * Called at boot, before anything binds a port. Throws rather than
+ * letting an unauthenticated API start.
  */
 export function assertAuthConfigured(): void {
   if (env.auth.token) {
+    if (env.auth.token.length < MIN_TOKEN_LENGTH) {
+      throw new AppError(
+        `API_TOKEN must be at least ${MIN_TOKEN_LENGTH} characters — ` +
+          'generate one with: node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"',
+        500,
+      );
+    }
     console.log('[Auth] bearer token required on all routes except /api/health');
     return;
   }
 
-  if (env.nodeEnv === 'production') {
+  if (env.auth.rawToken && !env.auth.token) {
+    // Present but whitespace: a half-filled .env, not a decision.
+    throw new AppError('API_TOKEN is set but empty — remove it or give it a value', 500);
+  }
+
+  if (!env.auth.allowUnauthenticated) {
     throw new AppError(
-      'API_TOKEN is required when NODE_ENV=production — refusing to start an unauthenticated API',
+      'API_TOKEN is not set. Refusing to start an unauthenticated API. ' +
+        'Set API_TOKEN, or set ALLOW_UNAUTHENTICATED=true if this really is a ' +
+        'local development server on a trusted network.',
       500,
     );
   }
 
   console.warn(
-    '[Auth] API_TOKEN is not set — authentication is DISABLED. ' +
-      'Set API_TOKEN before exposing this server to a network.',
+    '[Auth] ALLOW_UNAUTHENTICATED=true — every route is open. ' +
+      'Anyone who can reach this port can read your vault and mint credentials.',
   );
 }
 
 export function requireAuth(req: Request, _res: Response, next: NextFunction): void {
-  if (!env.auth.token) return next(); // development only; see assertAuthConfigured
+  // Reached only when the boot check above explicitly allowed it.
+  if (!env.auth.token) {
+    if (!env.auth.allowUnauthenticated) {
+      return next(new AppError('Server is misconfigured: authentication unavailable', 500));
+    }
+    return next();
+  }
+
   if (PUBLIC_PATHS.has(req.path)) return next();
 
   const presented = extractToken(req);
@@ -95,9 +131,7 @@ function extractToken(req: Request): string | null {
  * secret's length, so both sides are hashed to a fixed width first.
  */
 function matches(presented: string, expected: string): boolean {
-  const a = fixedWidth(presented);
-  const b = fixedWidth(expected);
-  return timingSafeEqual(a, b);
+  return timingSafeEqual(fixedWidth(presented), fixedWidth(expected));
 }
 
 function fixedWidth(value: string): Buffer {

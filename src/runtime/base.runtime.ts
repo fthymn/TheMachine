@@ -11,14 +11,36 @@ import {
 /**
  * BaseRuntime
  * ------------------------------------------------------------------
- * Shared plumbing for every adapter: timeouts, JSON POST, streaming
- * line framing, and uniform error mapping. Uses Node 18+ native fetch
- * rather than vendor SDKs.
+ * Shared plumbing for every adapter: timeouts, cancellation, JSON POST,
+ * streaming line framing, and uniform error mapping. Uses Node 18+
+ * native fetch rather than vendor SDKs.
  *
  * Why no SDKs: four SDKs means four dependency trees, four release
  * cadences and four sets of breaking changes for what is ultimately a
  * JSON POST. The wire formats are stable and small; owning them keeps
  * the dependency surface minimal and the adapters readable.
+ *
+ * ## Cancellation, and the bug that made it necessary
+ *
+ * The first version of this file cleared its abort timer in a `finally`
+ * as soon as the response *headers* arrived, then dropped the controller.
+ * Every stream body was therefore consumed with no timeout and nothing
+ * able to abort it. A reliability review traced the consequence: a
+ * provider that answers 200 and then stalls — half-open TCP, a hung
+ * inference, a load balancer holding the connection — leaves
+ * `for await (const chunk of response.body)` pending forever, so the
+ * orchestrator's `finally { locks.delete(projectId) }` never runs and
+ * that room returns 409 until the process restarts. One stalled socket
+ * bricked a room.
+ *
+ * So the controller now outlives the body read, under two deadlines:
+ *   - an idle timeout, re-armed on every chunk, which catches a stream
+ *     that stops producing without closing; and
+ *   - an absolute deadline, so a provider that trickles one byte per
+ *     second forever cannot hold a turn open indefinitely.
+ * Both abort the underlying request rather than merely rejecting the
+ * promise, which is the difference between cancelling work and
+ * abandoning it.
  */
 export abstract class BaseRuntime implements IAgentRuntime {
   abstract readonly provider: AgentProvider;
@@ -27,14 +49,23 @@ export abstract class BaseRuntime implements IAgentRuntime {
   abstract complete(request: CompletionRequest): Promise<CompletionResult>;
   abstract stream(request: CompletionRequest): AsyncIterable<StreamEvent>;
 
-  /** POSTs JSON with a timeout and maps transport/HTTP failures to AppError. */
+  /** POSTs JSON and parses the body under the same deadline as the request. */
   protected async postJson<T>(
     url: string,
     body: unknown,
     headers: Record<string, string>,
   ): Promise<T> {
-    const response = await this.post(url, body, headers);
-    return (await response.json()) as T;
+    const call = await this.post(url, body, headers);
+    try {
+      const text = await this.readCapped(call.response);
+      return JSON.parse(text) as T;
+    } catch (err) {
+      throw this.asAppError(err);
+    } finally {
+      // Abort even on success: it releases the connection rather than
+      // leaving it pinned until garbage collection.
+      call.dispose();
+    }
   }
 
   /**
@@ -45,14 +76,19 @@ export abstract class BaseRuntime implements IAgentRuntime {
    * chunk-boundary handling belongs here rather than in each adapter.
    * Network chunks split mid-line routinely; the carry buffer is what
    * keeps a half-arrived JSON object from being parsed.
+   *
+   * The carry buffer is capped: a provider that emits a large payload
+   * with no newline, or writes binary, would otherwise grow one string
+   * until the heap is exhausted.
    */
   protected async *postLines(
     url: string,
     body: unknown,
     headers: Record<string, string>,
   ): AsyncGenerator<string> {
-    const response = await this.post(url, body, headers);
-    if (!response.body) {
+    const call = await this.post(url, body, headers);
+    if (!call.response.body) {
+      call.dispose();
       throw new AppError(`[${this.provider}] streaming response had no body`, 502);
     }
 
@@ -60,8 +96,17 @@ export abstract class BaseRuntime implements IAgentRuntime {
     let carry = '';
 
     try {
-      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      for await (const chunk of call.response.body as unknown as AsyncIterable<Uint8Array>) {
+        call.touch(); // progress: re-arm the idle timeout
         carry += decoder.decode(chunk, { stream: true });
+
+        if (carry.length > env.orchestration.maxLineBytes) {
+          throw new AppError(
+            `[${this.provider}] stream line exceeded ${env.orchestration.maxLineBytes} bytes`,
+            502,
+          );
+        }
+
         const lines = carry.split('\n');
         carry = lines.pop() ?? ''; // last element is an incomplete line
         for (const line of lines) {
@@ -73,6 +118,10 @@ export abstract class BaseRuntime implements IAgentRuntime {
       if (tail) yield tail;
     } catch (err) {
       throw this.asAppError(err);
+    } finally {
+      // Runs on early return too — an adapter that stops consuming must
+      // not leave the request open.
+      call.dispose();
     }
   }
 
@@ -83,14 +132,42 @@ export abstract class BaseRuntime implements IAgentRuntime {
     return payload && payload !== '[DONE]' ? payload : null;
   }
 
-  /** Shared request path for both JSON and streaming calls. */
+  /**
+   * Shared request path. Returns the response plus the handles needed to
+   * keep it under a deadline while its body is read.
+   */
   private async post(
     url: string,
     body: unknown,
     headers: Record<string, string>,
-  ): Promise<Response> {
+  ): Promise<ProviderCall> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), env.orchestration.requestTimeoutMs);
+    const startedAt = Date.now();
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const armIdle = (): void => {
+      if (disposed) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => controller.abort(), env.orchestration.requestTimeoutMs);
+    };
+
+    const touch = (): void => {
+      if (Date.now() - startedAt > env.orchestration.streamDeadlineMs) {
+        controller.abort();
+        return;
+      }
+      armIdle();
+    };
+
+    const dispose = (): void => {
+      if (disposed) return;
+      disposed = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      controller.abort();
+    };
+
+    armIdle();
 
     try {
       const response = await fetch(url, {
@@ -102,28 +179,40 @@ export abstract class BaseRuntime implements IAgentRuntime {
 
       if (!response.ok) {
         const detail = await response.text().catch(() => '');
+        dispose();
         throw new AppError(
-          `[${this.provider}] provider returned ${response.status}: ${truncate(detail)}`,
+          // The provider's own body is logged rather than returned: it can
+          // carry base URLs and provider-side detail a caller should not see.
+          `[${this.provider}] provider returned ${response.status}`,
           response.status >= 500 ? 502 : 400,
+          { detail: truncate(detail) },
         );
       }
 
-      return response;
+      return { response, touch, dispose };
     } catch (err) {
+      dispose();
       throw this.asAppError(err);
-    } finally {
-      // The timer only guards connection setup and headers; a streaming body
-      // is consumed after this returns, so holding the timeout would abort
-      // every long generation.
-      clearTimeout(timer);
     }
+  }
+
+  /** Reads a non-streaming body with a size ceiling. */
+  private async readCapped(response: Response): Promise<string> {
+    const text = await response.text();
+    if (text.length > env.orchestration.maxResponseBytes) {
+      throw new AppError(
+        `[${this.provider}] response exceeded ${env.orchestration.maxResponseBytes} bytes`,
+        502,
+      );
+    }
+    return text;
   }
 
   private asAppError(err: unknown): AppError {
     if (err instanceof AppError) return err;
     if (err instanceof Error && err.name === 'AbortError') {
       return new AppError(
-        `[${this.provider}] request timed out after ${env.orchestration.requestTimeoutMs}ms`,
+        `[${this.provider}] request timed out or was cancelled`,
         504,
       );
     }
@@ -143,10 +232,37 @@ export abstract class BaseRuntime implements IAgentRuntime {
     }
   }
 
+  /**
+   * Raised by an adapter when its stream ended without the vendor's
+   * terminal event.
+   *
+   * This is not pedantry: a mid-stream TCP reset ends the line loop
+   * normally, so without this check a half-sentence became the agent's
+   * durable room message, was spoken aloud, fed to the next agent as
+   * context and summarized into long-term memory — all reported as a
+   * successful turn.
+   */
+  protected assertStreamCompleted(completed: boolean): void {
+    if (!completed) {
+      throw new AppError(
+        `[${this.provider}] stream ended before completion — treating the partial reply as failed`,
+        502,
+      );
+    }
+  }
+
   /** Adapters that need a tool-call id but whose vendor doesn't issue one. */
   protected synthesizeCallId(name: string, index: number): string {
     return `${this.provider}-${name}-${index}`;
   }
+}
+
+interface ProviderCall {
+  response: Response;
+  /** Signals progress, re-arming the idle timeout. */
+  touch(): void;
+  /** Cancels the request and clears timers. Idempotent. */
+  dispose(): void;
 }
 
 function truncate(text: string, limit = 300): string {

@@ -14,6 +14,7 @@ import {
   IRoomRepository,
   ITeamRepository,
 } from '../repository.types';
+import { NotFoundError } from '../../utils/app-error';
 
 /**
  * sqlite.repositories.ts
@@ -42,17 +43,21 @@ export class SqliteAgentRepository implements IAgentRepository {
   }
 
   async findAll(): Promise<Agent[]> {
-    const rows = this.db.prepare('SELECT * FROM agents ORDER BY created_at').all() as Row[];
+    const rows = this.db.prepare('SELECT * FROM agents ORDER BY created_at, id').all() as Row[];
     return rows.map(toAgent);
   }
 
   /** One query rather than N — the reason this method exists on the interface. */
   async findByIds(ids: EntityId[]): Promise<Agent[]> {
     if (ids.length === 0) return [];
-    const placeholders = ids.map(() => '?').join(',');
+    // Deduplicated because `IN` collapses repeats: a caller passing the
+    // same id twice got one row back, and a naive length comparison
+    // upstream then reported a non-existent agent as missing.
+    const unique = [...new Set(ids)];
+    const placeholders = unique.map(() => '?').join(',');
     const rows = this.db
       .prepare(`SELECT * FROM agents WHERE id IN (${placeholders})`)
-      .all(...ids) as Row[];
+      .all(...unique) as Row[];
     return rows.map(toAgent);
   }
 
@@ -78,7 +83,7 @@ export class SqliteAgentRepository implements IAgentRepository {
   }
 
   async update(id: EntityId, entity: Agent): Promise<Agent> {
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE agents SET name = ?, title = ?, backstory = ?, provider = ?,
          model_name = ?, is_active = ?, updated_at = ? WHERE id = ?`,
@@ -93,6 +98,9 @@ export class SqliteAgentRepository implements IAgentRepository {
         entity.updatedAt,
         id,
       );
+    // An UPDATE matching no row changed nothing, so returning `entity`
+    // would report a write that never happened.
+    if (Number(result.changes) === 0) throw new NotFoundError('Agent', id);
     return entity;
   }
 
@@ -111,7 +119,7 @@ export class SqliteProjectRepository implements IProjectRepository {
   }
 
   async findAll(): Promise<Project[]> {
-    const rows = this.db.prepare('SELECT * FROM projects ORDER BY created_at').all() as Row[];
+    const rows = this.db.prepare('SELECT * FROM projects ORDER BY created_at, id').all() as Row[];
     return rows.map(toProject);
   }
 
@@ -135,7 +143,7 @@ export class SqliteProjectRepository implements IProjectRepository {
   }
 
   async update(id: EntityId, entity: Project): Promise<Project> {
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE projects SET name = ?, description = ?, obsidian_vault_path = ?,
          team_id = ?, updated_at = ? WHERE id = ?`,
@@ -148,6 +156,7 @@ export class SqliteProjectRepository implements IProjectRepository {
         entity.updatedAt,
         id,
       );
+    if (Number(result.changes) === 0) throw new NotFoundError('Project', id);
     return entity;
   }
 
@@ -166,13 +175,13 @@ export class SqliteTeamRepository implements ITeamRepository {
   }
 
   async findAll(): Promise<Team[]> {
-    const rows = this.db.prepare('SELECT * FROM teams ORDER BY created_at').all() as Row[];
+    const rows = this.db.prepare('SELECT * FROM teams ORDER BY created_at, id').all() as Row[];
     return rows.map((row) => this.hydrate(row));
   }
 
   async findByProjectId(projectId: EntityId): Promise<Team | null> {
     const row = this.db
-      .prepare('SELECT * FROM teams WHERE project_id = ? ORDER BY created_at DESC LIMIT 1')
+      .prepare('SELECT * FROM teams WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1')
       .get(projectId) as Row | undefined;
     return row ? this.hydrate(row) : null;
   }
@@ -196,13 +205,19 @@ export class SqliteTeamRepository implements ITeamRepository {
   }
 
   async update(id: EntityId, entity: Team): Promise<Team> {
+    // The row would keep `id` while the returned object claimed the
+    // other. The services already force these to agree; this makes a
+    // future caller that does not fail loudly.
+    if (entity.id !== id) {
+      throw new Error(`Team id mismatch: updating ${id} with entity ${entity.id}`);
+    }
     this.db.exec('BEGIN');
     try {
       this.db
         .prepare('UPDATE teams SET project_id = ?, name = ?, updated_at = ? WHERE id = ?')
         .run(entity.projectId, entity.name, entity.updatedAt, id);
       this.db.prepare('DELETE FROM team_agents WHERE team_id = ?').run(id);
-      this.writeMembers({ ...entity, id });
+      this.writeMembers(entity);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -222,6 +237,36 @@ export class SqliteTeamRepository implements ITeamRepository {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  async replaceForProject(team: Team): Promise<Team> {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // Insert the replacement first, then drop the others: if anything
+      // in this transaction fails, the project is left with its original
+      // team rather than with none.
+      this.db
+        .prepare(
+          `INSERT INTO teams (id, project_id, name, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(team.id, team.projectId, team.name, team.createdAt, team.updatedAt);
+      this.writeMembers(team);
+
+      const stale = this.db
+        .prepare('SELECT id FROM teams WHERE project_id = ? AND id != ?')
+        .all(team.projectId, team.id) as Array<{ id: string }>;
+      for (const row of stale) {
+        this.db.prepare('DELETE FROM team_agents WHERE team_id = ?').run(row.id);
+        this.db.prepare('DELETE FROM teams WHERE id = ?').run(row.id);
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return team;
   }
 
   private writeMembers(team: Team): void {

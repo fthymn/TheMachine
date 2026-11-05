@@ -31,7 +31,9 @@ export class SqliteDriver {
     // WAL lets readers proceed during a write, which matters once SSE
     // consumers poll a room while a dispatch is writing turns.
     if (filePath !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL');
-    // Without this, SQLite does not enforce the relationships we declare.
+    // On for any constraint a future migration declares. The current
+    // schema has none: every cascade is explicit in ProjectService,
+    // because a room's deletion order matters to the vector index too.
     this.db.exec('PRAGMA foreign_keys = ON');
 
     const version = migrate(this.db);
@@ -75,14 +77,33 @@ export class SqliteDriver {
     }));
   }
 
-  saveMemory(records: MemoryRecord[]): void {
-    const insert = this.db.prepare(
-      `INSERT INTO memory_records (id, project_id, kind, text, embedding, metadata, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET
-         kind = excluded.kind, text = excluded.text,
-         embedding = excluded.embedding, metadata = excluded.metadata`,
+  /**
+   * Upserts a single record.
+   *
+   * saveMemory() rewrote the whole index for one new note: at a few
+   * thousand records that is megabytes of JSON serialization and
+   * thousands of upserts blocking a synchronous API, after every
+   * dispatch. The bulk path is kept for shutdown only.
+   */
+  saveMemoryRecord(record: MemoryRecord): void {
+    this.memoryUpsert().run(
+      record.id,
+      record.projectId,
+      record.kind,
+      record.text,
+      record.embedding ? JSON.stringify(record.embedding) : null,
+      JSON.stringify(record.metadata),
+      record.createdAt,
     );
+  }
+
+  /** Removes a project's records, so a deleted project's memory stays deleted. */
+  deleteMemoryByProject(projectId: string): void {
+    this.db.prepare('DELETE FROM memory_records WHERE project_id = ?').run(projectId);
+  }
+
+  saveMemory(records: MemoryRecord[]): void {
+    const insert = this.memoryUpsert();
 
     this.db.exec('BEGIN');
     try {
@@ -102,6 +123,16 @@ export class SqliteDriver {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  private memoryUpsert() {
+    return this.db.prepare(
+      `INSERT INTO memory_records (id, project_id, kind, text, embedding, metadata, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET
+         kind = excluded.kind, text = excluded.text,
+         embedding = excluded.embedding, metadata = excluded.metadata`,
+    );
   }
 
   close(): void {

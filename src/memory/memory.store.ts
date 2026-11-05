@@ -17,6 +17,8 @@ import { IVectorStore, MemoryHit, MemoryRecord } from './vector.types';
  */
 export class InMemoryVectorStore implements IVectorStore {
   private readonly byProject = new Map<EntityId, MemoryRecord[]>();
+  /** One warning per process, not per search. */
+  private warnedDimensions = false;
 
   async upsert(record: MemoryRecord): Promise<MemoryRecord> {
     const bucket = this.byProject.get(record.projectId) ?? [];
@@ -29,8 +31,23 @@ export class InMemoryVectorStore implements IVectorStore {
 
   async search(projectId: EntityId, embedding: number[], limit: number): Promise<MemoryHit[]> {
     const bucket = this.byProject.get(projectId) ?? [];
-    return bucket
-      .filter((record) => record.embedding?.length === embedding.length)
+
+    // Dimension mismatch means a different embedding model produced the
+    // record. Comparing them is meaningless, but silently excluding them
+    // made a model swap look like memory loss, so it is reported once.
+    const comparable = bucket.filter((r) => r.embedding?.length === embedding.length);
+    const skipped = bucket.filter(
+      (r) => r.embedding && r.embedding.length !== embedding.length,
+    ).length;
+    if (skipped > 0 && !this.warnedDimensions) {
+      this.warnedDimensions = true;
+      console.warn(
+        `[Memory] ${skipped} record(s) were embedded at a different dimension and are ` +
+          'excluded from vector search. Re-embed them or restore the previous EMBEDDING_MODEL.',
+      );
+    }
+
+    return comparable
       .map((record) => ({ record, score: cosine(embedding, record.embedding!) }))
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
@@ -42,10 +59,16 @@ export class InMemoryVectorStore implements IVectorStore {
    * with Ollama switched off instead of returning nothing.
    */
   async keywordSearch(projectId: EntityId, query: string, limit: number): Promise<MemoryHit[]> {
-    const terms = query
-      .toLowerCase()
-      .split(/\W+/)
-      .filter((t) => t.length > 2);
+    // Deduplicated: a repeated word inflated the denominator, so saying
+    // the same term twice made every note score lower.
+    const terms = [
+      ...new Set(
+        query
+          .toLowerCase()
+          .split(/\W+/)
+          .filter((t) => t.length > 2),
+      ),
+    ];
     if (terms.length === 0) return [];
 
     const bucket = this.byProject.get(projectId) ?? [];
@@ -108,3 +131,4 @@ function cosine(a: number[], b: number[]): number {
 }
 
 export const vectorStore = new InMemoryVectorStore();
+

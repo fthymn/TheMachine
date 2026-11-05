@@ -123,6 +123,101 @@ test('search reports file and line, and listing skips dotfiles and symlinks', as
   assert.doesNotMatch(listed.content, /\.obsidian/);
 });
 
+/* ------------------------------------------------------------------ */
+/* Regressions for escapes a security review found in the first version */
+/* ------------------------------------------------------------------ */
+
+test('writing through a final-component symlink is refused', async () => {
+  const { root, registry } = await makeVault();
+  const outside = await fs.realpath(path.dirname(await fs.realpath(path.join(root, 'trap.md'))));
+
+  const result = await registry.execute(
+    { id: '1', name: 'vault_write', arguments: { path: 'trap.md', content: 'PWNED' } },
+    ctx,
+  );
+
+  // The original code realpath'd the nearest existing *ancestor* and then
+  // wrote to the unresolved candidate, so writeFile followed the link.
+  // Combined with a client-chosen vault root and `.json` being writable,
+  // that let an agent rewrite mcp.config.json and get arbitrary commands
+  // spawned on the next restart.
+  assert.equal(result.isError, true, 'a write must not follow a symlink out of the vault');
+  const target = await fs.readFile(path.join(outside, 'secret.md'), 'utf-8');
+  assert.equal(target, 'TOP SECRET', 'the file outside the vault is untouched');
+});
+
+test('appending through a final-component symlink is refused', async () => {
+  const { root, registry } = await makeVault();
+  const outside = await fs.realpath(path.dirname(await fs.realpath(path.join(root, 'trap.md'))));
+
+  const result = await registry.execute(
+    { id: '1', name: 'vault_append', arguments: { path: 'trap.md', content: 'PWNED' } },
+    ctx,
+  );
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(await fs.readFile(path.join(outside, 'secret.md'), 'utf-8'), /PWNED/);
+});
+
+test('search does not read through symlinked files', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_search', arguments: { query: 'TOP SECRET' } },
+    ctx,
+  );
+
+  // A Dirent for a symlink answers false to both isDirectory() and
+  // isFile(), so testing only for directories let symlinked files fall
+  // into the extension branch and be read.
+  assert.doesNotMatch(result.content, /TOP SECRET/);
+});
+
+test('listing does not include symlinked files', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute({ id: '1', name: 'vault_list', arguments: {} }, ctx);
+  assert.doesNotMatch(result.content, /trap\.md/);
+});
+
+test('reading is restricted by extension, not only writing', async () => {
+  const { root, registry } = await makeVault();
+  await fs.writeFile(path.join(root, 'secrets.env'), 'API_TOKEN=abc');
+
+  const result = await registry.execute(
+    { id: '1', name: 'vault_read', arguments: { path: 'secrets.env' } },
+    ctx,
+  );
+  // "A vault is notes" constrained writes but not reads, so anything
+  // inside the vault directory was readable.
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(result.content, /abc/);
+});
+
+test('a null byte in a path is refused rather than truncated by the syscall', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_read', arguments: { path: 'notes/auth.md\0.png' } },
+    ctx,
+  );
+  assert.equal(result.isError, true);
+});
+
+test('a model-chosen maxHits cannot exceed the configured ceiling', async () => {
+  const { root, vault } = await makeVault();
+  for (let i = 0; i < 30; i++) {
+    await fs.writeFile(path.join(root, `n${i}.md`), 'needle\nneedle\nneedle');
+  }
+  // The model supplies this argument; unbounded, it was a licence to
+  // read the whole vault into one tool result.
+  const hits = await vault.search('needle', 1e9);
+  assert.ok(hits.length <= 100, `clamped to the ceiling, got ${hits.length}`);
+});
+
+test('a non-regular file is refused rather than read', async () => {
+  const { root, vault } = await makeVault();
+  await fs.mkdir(path.join(root, 'folder.md'));
+  // A directory named like a note, or a FIFO, would otherwise be opened.
+  await assert.rejects(() => vault.read('folder.md'), /Not a regular file|not found/);
+});
+
 test('a wedged tool times out instead of holding the dispatch lock', async () => {
   const registry = new ToolRegistry();
   registry.register({

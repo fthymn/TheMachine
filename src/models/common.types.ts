@@ -7,7 +7,14 @@
  * domain layer.
  */
 
-/** Branded-friendly alias — keeps signatures self-documenting. */
+/**
+ * An entity's identifier.
+ *
+ * A plain alias, not a branded type: every id is mutually assignable, so
+ * `setActiveSpeaker(projectId, projectId)` typechecks. It is here for
+ * readability, and the storage layer stays free of a nominal type that
+ * would have to be cast at every boundary.
+ */
 export type EntityId = string;
 
 /** ISO-8601 timestamp string. Serializes cleanly to JSON for mobile clients. */

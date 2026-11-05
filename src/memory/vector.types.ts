@@ -22,6 +22,14 @@ export interface MemoryRecord {
   text: string;
   /** Null when embedding was unavailable; such records are still searchable by keyword. */
   embedding: number[] | null;
+  /**
+   * The model that produced the embedding.
+   *
+   * Recorded because search can only compare vectors of equal length, so
+   * changing EMBEDDING_MODEL silently excluded every older record from
+   * vector search with no signal at all.
+   */
+  embeddingModel?: string | null;
   /** Free-form provenance: which agents spoke, which messages it covers. */
   metadata: Record<string, unknown>;
   createdAt: ISODateString;

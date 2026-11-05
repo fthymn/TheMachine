@@ -5,7 +5,10 @@ import { hasExistingData } from '../repositories';
 
 /**
  * Seeds an example project + team so the API is testable immediately
- * after boot. Runs only against the in-memory store (SPRINT 1).
+ * after boot.
+ *
+ * Runs against every driver, which is why the guard below exists: with a
+ * durable one, re-seeding would duplicate the roster on each restart.
  */
 export async function seedDatabase(): Promise<void> {
   // With a durable driver, re-seeding on every boot would duplicate the

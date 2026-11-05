@@ -28,6 +28,17 @@ import type { RoomEvent } from '../events/room-events';
 import type { DispatchResult, RoutingStrategy, TurnOutcome } from '../services/orchestrator.service';
 import type { WorkspaceView } from '../services/project.service';
 
+/**
+ * Authentication: every request carries the shared secret as
+ *   Authorization: Bearer <API_TOKEN>
+ * except GET /api/health. The SSE route additionally accepts
+ * `?access_token=` because EventSource cannot set headers.
+ */
+export const AUTH_HEADER = 'Authorization';
+export const authHeader = (token: string): Record<string, string> => ({
+  [AUTH_HEADER]: `Bearer ${token}`,
+});
+
 /* ------------------------------------------------------------------ */
 /* Re-exported domain types                                            */
 /* ------------------------------------------------------------------ */

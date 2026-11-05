@@ -13,14 +13,18 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 109 tests, no external services required
+npm test                 # 120 tests, no external services required
 ```
 
 ```bash
-curl http://localhost:3000/api/health
-curl http://localhost:3000/api/runtimes      # which providers are usable
-curl http://localhost:3000/api/tools         # what agents can reach
+curl http://localhost:3000/api/health        # open: infrastructure probe
+curl -H "Authorization: Bearer $API_TOKEN" http://localhost:3000/api/runtimes
+curl -H "Authorization: Bearer $API_TOKEN" http://localhost:3000/api/tools
 ```
+
+Every route except `/api/health` requires `Authorization: Bearer $API_TOKEN`. Leaving
+`API_TOKEN` empty disables auth for local development; `NODE_ENV=production` refuses to start
+without it rather than serving an open API.
 
 Requires **Node 22.5+** (for `node:sqlite`). Three runtime dependencies: `express`, `cors`,
 `dotenv`.
@@ -114,6 +118,7 @@ Everything has a default except provider credentials. See `.env.example`.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
+| `API_TOKEN` | — | Shared bearer secret. Required in production |
 | `STORAGE_DRIVER` | `sqlite` | `sqlite` · `file` (JSON snapshot) · `memory` |
 | `MAX_TURNS_PER_DISPATCH` | `4` | Agent replies per message — the token-burn guard |
 | `MAX_TOOL_ITERATIONS` | `5` | Tool round-trips per turn before an answer is forced |
@@ -197,6 +202,16 @@ Participant identity is derived from the agent id, because LiveKit evicts a part
 a second joins under the same identity — a stable identity means a reconnect rejoins instead
 of kicking the original.
 
+**A shared secret, not a user model.** This backend has one operator and a mobile client
+acting as that operator; inventing accounts and sessions to protect a single-tenant service
+would be ceremony, and every route would still check the same thing. Comparison is
+timing-safe — a plain `===` returns faster the earlier it finds a mismatched byte, leaking the
+secret one character at a time to anyone measuring. Production fails closed: an unset token
+is convenient in development and catastrophic in production, so the server refuses to boot.
+The SSE route also accepts the token in the query string because `EventSource` cannot set
+headers; that is a real weakening — query strings land in proxy logs — so it is confined to
+that one route.
+
 **Validation lives in the services, not a schema library.** Domain rules belong where the
 domain is, and `ValidationError` already maps to 400. The one gap middleware fills is the
 *shape* of the body: `req.body.content` on an array is `undefined`, and the resulting error
@@ -208,7 +223,7 @@ names a field rather than the real problem.
 npm test
 ```
 
-109 assertions on `node:test`, no test framework and no running services. Notably:
+120 assertions on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.
@@ -219,12 +234,15 @@ npm test
 - **Vault** tests include a symlink escape attempt and an executable-extension write.
 - **The HTTP layer** is tested with request/response doubles — this project's status codes
   and envelope, not Express's router.
+- **Auth** covers length-mismatched tokens (which would throw rather than reject without
+  digesting first), malformed headers, the query-parameter route confinement, and the
+  production boot refusal.
 
 ## Roadmap
 
 Delivered: project skeleton · provider adapters · orchestration · persistence · streaming ·
 tool calling · MCP + Obsidian · vector memory · LiveKit tokens · SQLite · API contract ·
-test suite.
+test suite · bearer auth.
 
 Next: text-to-speech so agents actually speak into the room; a Postgres/pgvector driver when
 scale calls for it; a WebSocket gateway alongside SSE; the React Native client against

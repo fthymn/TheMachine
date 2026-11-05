@@ -5,12 +5,17 @@ import { createApp } from './app';
 import { seedDatabase } from './data/seed';
 import { initPersistence, shutdownPersistence } from './repositories';
 import { bootstrapTools } from './tools/bootstrap-tools';
+import { assertAuthConfigured } from './middleware/auth';
 import { mcpManager } from './mcp/mcp.manager';
 import { env } from './config/env';
 
 async function bootstrap(): Promise<void> {
   // Persistence first: services resolve repositories lazily but the
   // seeder runs immediately, so the container must already exist.
+  // Checked before anything binds a port, so a misconfigured production
+  // deployment fails at startup rather than serving an open API.
+  assertAuthConfigured();
+
   await initPersistence();
   await seedDatabase();
   await bootstrapTools();

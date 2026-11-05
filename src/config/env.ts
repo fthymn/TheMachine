@@ -80,6 +80,15 @@ export const env = {
     maxToolIterations: int('MAX_TOOL_ITERATIONS', 5),
   },
 
+  /** API authentication. */
+  auth: {
+    /**
+     * Shared secret every request must present as a bearer token.
+     * Empty disables auth, which is refused when NODE_ENV=production.
+     */
+    token: str('API_TOKEN'),
+  },
+
   /** LiveKit audio rooms. */
   livekit: {
     url: str('LIVEKIT_URL'),

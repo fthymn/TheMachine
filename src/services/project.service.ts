@@ -1,4 +1,4 @@
-import { v4 as uuid } from 'uuid';
+import { newId } from '../utils/id';
 import { repos } from '../repositories';
 import {
   Project,
@@ -39,7 +39,7 @@ export class ProjectService {
 
     const now = new Date().toISOString();
     const project: Project = {
-      id: uuid(),
+      id: newId(),
       name: dto.name.trim(),
       description: dto.description?.trim() ?? '',
       obsidianVaultPath: dto.obsidianVaultPath ?? null,
@@ -103,7 +103,7 @@ export class ProjectService {
 
     const now = new Date().toISOString();
     const team: Team = {
-      id: uuid(),
+      id: newId(),
       projectId,
       name: dto.name?.trim() || `${project.name} Team`,
       agentIds: dto.agentIds,
@@ -165,7 +165,7 @@ export class ProjectService {
     await this.ensureRoom(projectId);
     return repos().rooms.appendMessage({
       ...message,
-      id: uuid(),
+      id: newId(),
       projectId,
       timestamp: new Date().toISOString(),
     });

@@ -2,6 +2,7 @@ import express, { Application } from 'express';
 import cors from 'cors';
 import apiRoutes from './routes';
 import { errorHandler, notFoundHandler } from './middleware/error-handler';
+import { requestLogger, requireJsonObject } from './middleware/request-context';
 
 /**
  * createApp — app factory kept separate from the HTTP listener so
@@ -13,6 +14,8 @@ export function createApp(): Application {
 
   app.use(cors()); // mobile / web clients from any origin (tighten in prod)
   app.use(express.json({ limit: '1mb' }));
+  app.use(requestLogger);
+  app.use(requireJsonObject);
 
   app.use('/api', apiRoutes);
 

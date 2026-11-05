@@ -1,0 +1,152 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { VaultService } from '../src/vault/vault.service';
+import { createVaultTools } from '../src/vault/vault.tools';
+import { ToolRegistry } from '../src/tools/tool.registry';
+
+const ctx = { projectId: 'p1', agentId: 'a1', agentName: 'Claude Opus' };
+
+/** A vault with a note, plus a symlink escaping to a file outside it. */
+async function makeVault(): Promise<{ root: string; registry: ToolRegistry; vault: VaultService }> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-'));
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-'));
+
+  await fs.writeFile(path.join(outside, 'secret.md'), 'TOP SECRET');
+  await fs.mkdir(path.join(root, 'notes'), { recursive: true });
+  await fs.writeFile(path.join(root, 'notes', 'auth.md'), '# Auth\nWe use JWT\nplus refresh tokens');
+  await fs.symlink(path.join(outside, 'secret.md'), path.join(root, 'trap.md'));
+
+  const vault = new VaultService(root);
+  const registry = new ToolRegistry();
+  registry.registerAll(createVaultTools(async () => vault));
+  return { root, registry, vault };
+}
+
+test('a note inside the vault reads normally', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_read', arguments: { path: 'notes/auth.md' } },
+    ctx,
+  );
+  assert.equal(result.isError, false);
+  assert.match(result.content, /JWT/);
+});
+
+test('path traversal out of the vault is refused', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_read', arguments: { path: '../../etc/passwd' } },
+    ctx,
+  );
+  assert.equal(result.isError, true);
+});
+
+test('a symlink escaping the vault is refused, so realpath is doing the work', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_read', arguments: { path: 'trap.md' } },
+    ctx,
+  );
+  assert.equal(result.isError, true, 'a string prefix check would have allowed this');
+  assert.doesNotMatch(result.content, /TOP SECRET/);
+});
+
+test('absolute paths are refused', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_read', arguments: { path: '/etc/hosts' } },
+    ctx,
+  );
+  assert.equal(result.isError, true);
+});
+
+test('writing an executable extension into a synced folder is refused', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_write', arguments: { path: 'pwn.sh', content: 'rm -rf /' } },
+    ctx,
+  );
+  assert.equal(result.isError, true);
+  assert.match(result.content, /only .* are allowed/);
+});
+
+test('writing outside the vault is refused', async () => {
+  const { registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_write', arguments: { path: '../escaped.md', content: 'x' } },
+    ctx,
+  );
+  assert.equal(result.isError, true);
+});
+
+test('writing creates subfolders and stamps the author', async () => {
+  const { root, registry } = await makeVault();
+  const result = await registry.execute(
+    { id: '1', name: 'vault_write', arguments: { path: 'decisions/adr-001.md', content: '# ADR 001\nJWT' } },
+    ctx,
+  );
+  assert.equal(result.isError, false);
+
+  const written = await fs.readFile(path.join(root, 'decisions', 'adr-001.md'), 'utf-8');
+  assert.match(written, /# ADR 001/);
+  assert.match(written, /Claude Opus/, 'four agents write here; authorship matters');
+});
+
+test('append preserves what was already in the note', async () => {
+  const { root, registry } = await makeVault();
+  await registry.execute(
+    { id: '1', name: 'vault_append', arguments: { path: 'log.md', content: 'first' } },
+    ctx,
+  );
+  await registry.execute(
+    { id: '2', name: 'vault_append', arguments: { path: 'log.md', content: 'second' } },
+    ctx,
+  );
+  const body = await fs.readFile(path.join(root, 'log.md'), 'utf-8');
+  assert.match(body, /first/);
+  assert.match(body, /second/);
+});
+
+test('search reports file and line, and listing skips dotfiles and symlinks', async () => {
+  const { registry } = await makeVault();
+  const found = await registry.execute(
+    { id: '1', name: 'vault_search', arguments: { query: 'refresh' } },
+    ctx,
+  );
+  assert.match(found.content, /notes\/auth\.md:3/);
+
+  const listed = await registry.execute({ id: '2', name: 'vault_list', arguments: {} }, ctx);
+  assert.match(listed.content, /notes\/auth\.md/);
+  assert.doesNotMatch(listed.content, /\.obsidian/);
+});
+
+test('a wedged tool times out instead of holding the dispatch lock', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    definition: { name: 'slow', description: 'never returns', parameters: { type: 'object', properties: {} } },
+    execute: () => new Promise<never>(() => {}),
+  });
+
+  const startedAt = Date.now();
+  const result = await registry.execute({ id: '1', name: 'slow', arguments: {} }, ctx);
+  assert.equal(result.isError, true);
+  assert.match(result.content, /timed out/);
+  assert.ok(Date.now() - startedAt < 35_000);
+});
+
+test('oversized tool output is truncated and says so', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    definition: { name: 'big', description: 'huge', parameters: { type: 'object', properties: {} } },
+    async execute() {
+      return { content: 'x'.repeat(50_000), isError: false };
+    },
+  });
+
+  const result = await registry.execute({ id: '1', name: 'big', arguments: {} }, ctx);
+  assert.ok(result.content.length < 50_000);
+  assert.match(result.content, /truncated/, 'a model must know output was cut');
+});

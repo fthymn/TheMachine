@@ -1,4 +1,4 @@
-import { v4 as uuid } from 'uuid';
+import { newId } from '../utils/id';
 import { repos } from '../repositories';
 import { Agent, CreateAgentDTO, UpdateAgentDTO, EntityId, AgentProvider } from '../models';
 import { NotFoundError, ValidationError } from '../utils/app-error';
@@ -13,7 +13,7 @@ export class AgentService {
 
     const now = new Date().toISOString();
     const agent: Agent = {
-      id: uuid(),
+      id: newId(),
       name: dto.name.trim(),
       title: dto.title.trim(),
       backstory: dto.backstory,

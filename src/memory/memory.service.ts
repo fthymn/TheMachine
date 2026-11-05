@@ -1,4 +1,4 @@
-import { v4 as uuid } from 'uuid';
+import { newId } from '../utils/id';
 import { env } from '../config/env';
 import { AgentProvider, EntityId, RoomMessage } from '../models';
 import { runtimeRegistry } from '../runtime/runtime.registry';
@@ -66,7 +66,7 @@ export class MemoryService {
     const vectors = await embeddingProvider.embed([text]);
 
     const record: MemoryRecord = {
-      id: uuid(),
+      id: newId(),
       projectId,
       kind,
       text,

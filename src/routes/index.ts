@@ -2,6 +2,7 @@ import { Request, Response, Router } from 'express';
 import projectRoutes from './project.routes';
 import agentRoutes from './agent.routes';
 import { roomController } from '../controllers/room.controller';
+import { audioController } from '../controllers/audio.controller';
 import { sendSuccess } from '../utils/api-response';
 
 const api = Router();
@@ -15,5 +16,6 @@ api.use('/projects', projectRoutes);
 api.use('/agents', agentRoutes);
 api.get('/runtimes', roomController.runtimeStatus.bind(roomController));
 api.get('/tools', roomController.toolStatus.bind(roomController));
+api.get('/audio/status', audioController.status.bind(audioController));
 
 export default api;

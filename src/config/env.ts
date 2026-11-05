@@ -65,6 +65,16 @@ export const env = {
     maxToolIterations: int('MAX_TOOL_ITERATIONS', 5),
   },
 
+  /** LiveKit audio rooms. */
+  livekit: {
+    url: str('LIVEKIT_URL'),
+    apiKey: str('LIVEKIT_API_KEY'),
+    apiSecret: str('LIVEKIT_API_SECRET'),
+    /** Room names are derived from the project id, never client-supplied. */
+    roomPrefix: str('LIVEKIT_ROOM_PREFIX', 'machine-'),
+    tokenTtlSeconds: int('LIVEKIT_TOKEN_TTL_SECONDS', 6 * 60 * 60),
+  },
+
   /** Long-term vector memory. */
   memory: {
     enabled: str('MEMORY_ENABLED', 'true') !== 'false',

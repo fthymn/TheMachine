@@ -24,6 +24,8 @@ import type {
   TeamWithAgents,
 } from '../models';
 import type { AccessToken, ParticipantRole } from '../livekit/livekit.types';
+import type { SpeechClip } from '../speech/speech.service';
+import type { SpeechProviderName } from '../speech/speech.types';
 import type { RoomEvent } from '../events/room-events';
 import type { DispatchResult, RoutingStrategy, TurnOutcome } from '../services/orchestrator.service';
 import type { WorkspaceView } from '../services/project.service';
@@ -60,6 +62,8 @@ export type {
   RoomEvent,
   AccessToken,
   ParticipantRole,
+  SpeechClip,
+  SpeechProviderName,
 };
 
 /* ------------------------------------------------------------------ */
@@ -136,6 +140,18 @@ export interface AudioStatusPayload {
   configured: boolean;
 }
 
+export interface SpeechStatusPayload {
+  enabled: boolean;
+  configured: boolean;
+  providers: Array<{ provider: SpeechProviderName; configured: boolean; voices: number }>;
+}
+
+export interface SynthesizeRequest {
+  text: string;
+  /** Provider-specific voice id; defaults to the provider's first voice. */
+  voice?: string;
+}
+
 /* ------------------------------------------------------------------ */
 /* Endpoint map                                                        */
 /* ------------------------------------------------------------------ */
@@ -153,6 +169,8 @@ export interface ApiEndpoints {
   'GET /api/runtimes': { body: never; payload: RuntimeStatusPayload[] };
   'GET /api/tools': { body: never; payload: ToolStatusPayload };
   'GET /api/audio/status': { body: never; payload: AudioStatusPayload };
+  'GET /api/speech/status': { body: never; payload: SpeechStatusPayload };
+  'POST /api/speech': { body: SynthesizeRequest; payload: SpeechClip };
 
   'POST /api/agents': { body: CreateAgentRequest; payload: Agent };
   'GET /api/agents': { body: never; payload: Agent[] };
@@ -183,6 +201,10 @@ export type ResponsePayload<R extends ApiRoute> = ApiEndpoints[R]['payload'];
 export type Envelope<R extends ApiRoute> = ApiResponse<ResponsePayload<R>>;
 
 /**
+ * GET /api/speech/:clip returns raw audio bytes rather than an
+ * envelope, so it has no entry above either: an audio element needs
+ * bytes, and base64 in JSON would inflate every clip by a third.
+ *
  * GET /api/projects/:id/room/stream is Server-Sent Events, not JSON, so
  * it has no entry above. Each frame's `data:` line is one RoomEvent, and
  * the SSE `event:` name is that event's `type`.

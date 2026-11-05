@@ -13,7 +13,7 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 120 tests, no external services required
+npm test                 # 134 tests, no external services required
 ```
 
 ```bash
@@ -53,6 +53,7 @@ the-machine/
 │   ├── vault/                 # Obsidian vault bridge, path-escape hardened
 │   ├── memory/                # Vector memory: embeddings, store, recall
 │   ├── livekit/               # Access-token minting (hand-rolled HS256 JWT)
+│   ├── speech/                # Text-to-speech: ISpeechProvider + adapters, clip cache
 │   ├── events/                # RoomEventBus — orchestrator → transports
 │   ├── repositories/          # Persistence seam
 │   │   ├── repository.types.ts
@@ -91,6 +92,9 @@ Every response shares one envelope, errors and 404s included:
 | PATCH | `/api/projects/:id/room/audio` | Toggle the audio flag |
 | POST | `/api/projects/:id/audio/token` | Mint a LiveKit join credential |
 | POST | `/api/projects/:id/audio/start` · `/stop` | Start / end the audio session |
+| GET | `/api/speech/status` | Which voice providers are usable |
+| POST | `/api/speech` | Synthesize arbitrary text (`{ text, voice? }`) |
+| GET | `/api/speech/:clip` | Raw audio bytes for a clip, immutably cacheable |
 
 `src/contract/api.contract.ts` is the typed version of this table, derived from the domain
 models rather than written by hand — a mobile client copies that one file and gets request
@@ -202,6 +206,29 @@ Participant identity is derived from the agent id, because LiveKit evicts a part
 a second joins under the same identity — a stable identity means a reconnect rejoins instead
 of kicking the original.
 
+**Speech is synthesized by the server and played by the client.** Publishing audio into a
+LiveKit room from a server needs either LiveKit's native server SDK — a different weight
+class from the HTTP calls every other integration here makes — or a configured Ingress
+endpoint this code cannot assume. So the server synthesizes and serves clips, and the client
+plays them in sync with the transcript it already streams. The trade-off is real and worth
+stating: a second human joining over LiveKit hears the operator but not the agents, because
+agent audio is client-side playback rather than a published track. Server-side publishing
+becomes a contained change once an Ingress exists.
+
+**OpenAI is the default voice provider, ElevenLabs the quality option.** A room with a GPT
+agent already has `OPENAI_API_KEY`, so speech costs no new account, no new billing
+relationship and no new setup step. For a platform whose point is running autonomously, the
+step that never has to happen is worth more than a marginally better voice. ElevenLabs is
+registered alongside it for when a room is demoed and the voices carry the impression.
+
+**Voices are assigned by roster position.** Four agents arguing in one room are unusable if
+they sound alike, and deriving voice from roster index makes the assignment deterministic
+across restarts rather than another thing to configure.
+
+**Clips are content-addressed and cached.** Agents repeat themselves — acknowledgements,
+restated constraints — and synthesis is billed per character, so an identical line is never
+paid for twice. An immutable URL also means clients can cache it for a year.
+
 **A shared secret, not a user model.** This backend has one operator and a mobile client
 acting as that operator; inventing accounts and sessions to protect a single-tenant service
 would be ceremony, and every route would still check the same thing. Comparison is
@@ -223,7 +250,7 @@ names a field rather than the real problem.
 npm test
 ```
 
-120 assertions on `node:test`, no test framework and no running services. Notably:
+134 assertions on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.
@@ -237,13 +264,16 @@ npm test
 - **Auth** covers length-mismatched tokens (which would throw rather than reject without
   digesting first), malformed headers, the query-parameter route confinement, and the
   production boot refusal.
+- **Speech** checks both vendors' real request shapes (voice in the body vs the URL path),
+  the cache actually preventing a second paid call, path-traversal attempts on clip ids, and
+  that a dead voice provider degrades to silence rather than a failed turn.
 
 ## Roadmap
 
 Delivered: project skeleton · provider adapters · orchestration · persistence · streaming ·
 tool calling · MCP + Obsidian · vector memory · LiveKit tokens · SQLite · API contract ·
-test suite · bearer auth.
+test suite · bearer auth · text-to-speech.
 
-Next: text-to-speech so agents actually speak into the room; a Postgres/pgvector driver when
-scale calls for it; a WebSocket gateway alongside SSE; the React Native client against
-`src/contract`.
+Next: server-side audio publishing once a LiveKit Ingress exists; speech-to-text so the
+operator can talk back; a Postgres/pgvector driver when scale calls for it; the React Native
+client against `src/contract`.

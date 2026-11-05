@@ -24,6 +24,16 @@ export type RoomEvent =
     }
   | { type: 'turn.failed'; projectId: EntityId; agentId: EntityId; error: string }
   | {
+      type: 'turn.speech';
+      projectId: EntityId;
+      agentId: EntityId;
+      messageId: EntityId;
+      /** API path the client fetches and plays. */
+      url: string;
+      voice: string;
+      format: string;
+    }
+  | {
       type: 'tool.called';
       projectId: EntityId;
       agentId: EntityId;

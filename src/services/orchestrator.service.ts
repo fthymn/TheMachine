@@ -11,6 +11,7 @@ import {
 } from '../runtime/runtime.types';
 import { toolRegistry } from '../tools/tool.registry';
 import { memoryService } from '../memory/memory.service';
+import { speechService, SpeechClip } from '../speech/speech.service';
 import { AppError, ValidationError } from '../utils/app-error';
 import { buildTranscript, extractMentions } from '../utils/transcript';
 import { projectService } from './project.service';
@@ -50,6 +51,8 @@ export interface TurnOutcome {
   latencyMs: number | null;
   /** Tools this agent ran while producing its answer. */
   tools: ToolTrace[];
+  /** Audio of this reply, when speech is configured. Null otherwise. */
+  speech: SpeechClip | null;
 }
 
 export interface DispatchResult {
@@ -220,6 +223,23 @@ export class OrchestratorService {
         latencyMs,
       });
 
+      // Synthesized after the text is written and published, so a
+      // streaming client renders the reply immediately and the audio
+      // follows, while the REST response — still being assembled — can
+      // carry the clip for a client that does not stream.
+      const speech = await speechService.speakForAgent(agent, roster, result.content);
+      if (speech) {
+        roomEvents.publish({
+          type: 'turn.speech',
+          projectId,
+          agentId: agent.id,
+          messageId: reply.id,
+          url: speech.url,
+          voice: speech.voice,
+          format: speech.format,
+        });
+      }
+
       return {
         agentId: agent.id,
         agentName: agent.name,
@@ -229,6 +249,7 @@ export class OrchestratorService {
         usage: result.usage,
         latencyMs,
         tools: traces,
+        speech,
       };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -249,6 +270,7 @@ export class OrchestratorService {
         usage: null,
         latencyMs: null,
         tools: traces,
+        speech: null,
       };
     }
   }

@@ -49,6 +49,10 @@ export const env = {
       apiKey: str('GOOGLE_API_KEY'),
       baseUrl: str('GOOGLE_BASE_URL', 'https://generativelanguage.googleapis.com'),
     },
+    elevenlabs: {
+      apiKey: str('ELEVENLABS_API_KEY'),
+      baseUrl: str('ELEVENLABS_BASE_URL', 'https://api.elevenlabs.io'),
+    },
     ollama: {
       /** Local runtime needs no key — only a reachable host. */
       baseUrl: str('OLLAMA_BASE_URL', 'http://localhost:11434'),
@@ -87,6 +91,23 @@ export const env = {
      * Empty disables auth, which is refused when NODE_ENV=production.
      */
     token: str('API_TOKEN'),
+  },
+
+  /** Text-to-speech. */
+  speech: {
+    enabled: str('SPEECH_ENABLED', 'true') !== 'false',
+    /**
+     * Default is openai because a room with a GPT agent already has that
+     * key: speech then costs no new account, and the setup step that
+     * never has to happen is worth more than a marginally better voice.
+     */
+    provider: pick(str('SPEECH_PROVIDER', 'openai'), ['openai', 'elevenlabs'] as const, 'openai'),
+    model: str('SPEECH_MODEL', 'gpt-4o-mini-tts'),
+    format: pick(str('SPEECH_FORMAT', 'mp3'), ['mp3', 'wav', 'opus'] as const, 'mp3'),
+    /** Long turns are truncated rather than refused; the text is in the transcript. */
+    maxChars: int('SPEECH_MAX_CHARS', 2_000),
+    cacheDir: str('SPEECH_CACHE_DIR', './.data/speech'),
+    timeoutMs: int('SPEECH_TIMEOUT_MS', 60_000),
   },
 
   /** LiveKit audio rooms. */

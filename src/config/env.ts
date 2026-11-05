@@ -110,6 +110,25 @@ export const env = {
     timeoutMs: int('SPEECH_TIMEOUT_MS', 60_000),
   },
 
+  /** Speech-to-text. */
+  stt: {
+    enabled: str('STT_ENABLED', 'true') !== 'false',
+    provider: pick(
+      str('STT_PROVIDER', 'openai'),
+      ['openai', 'local-whisper'] as const,
+      'openai',
+    ),
+    model: str('STT_MODEL', 'whisper-1'),
+    /** A self-hosted OpenAI-compatible transcription server. */
+    localBaseUrl: str('STT_LOCAL_BASE_URL'),
+    localModel: str('STT_LOCAL_MODEL', 'whisper-1'),
+    /** BCP-47 hint; empty means auto-detect. */
+    language: str('STT_LANGUAGE'),
+    /** Upload ceiling. Providers cap around 25MB, so this is not arbitrary. */
+    maxBytes: int('STT_MAX_BYTES', 25 * 1024 * 1024),
+    timeoutMs: int('STT_TIMEOUT_MS', 120_000),
+  },
+
   /** LiveKit audio rooms. */
   livekit: {
     url: str('LIVEKIT_URL'),

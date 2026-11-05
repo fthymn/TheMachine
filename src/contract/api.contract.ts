@@ -26,6 +26,7 @@ import type {
 import type { AccessToken, ParticipantRole } from '../livekit/livekit.types';
 import type { SpeechClip } from '../speech/speech.service';
 import type { SpeechProviderName } from '../speech/speech.types';
+import type { SttProviderName, TranscriptionResult } from '../speech/stt.types';
 import type { RoomEvent } from '../events/room-events';
 import type { DispatchResult, RoutingStrategy, TurnOutcome } from '../services/orchestrator.service';
 import type { WorkspaceView } from '../services/project.service';
@@ -64,6 +65,8 @@ export type {
   ParticipantRole,
   SpeechClip,
   SpeechProviderName,
+  SttProviderName,
+  TranscriptionResult,
 };
 
 /* ------------------------------------------------------------------ */
@@ -144,6 +147,30 @@ export interface SpeechStatusPayload {
   enabled: boolean;
   configured: boolean;
   providers: Array<{ provider: SpeechProviderName; configured: boolean; voices: number }>;
+  transcription: {
+    enabled: boolean;
+    configured: boolean;
+    providers: Array<{ provider: SttProviderName; configured: boolean }>;
+  };
+}
+
+/**
+ * The voice endpoint takes raw audio bytes as the request body, with
+ * Content-Type set to the recording's own type — not multipart and not
+ * base64, which would inflate every upload by a third.
+ */
+export interface VoiceMessagePayload {
+  transcription: TranscriptionResult;
+  /** Null when ?transcribeOnly=true, so a client can confirm before the agents act. */
+  dispatched: DispatchResult | null;
+}
+
+export interface VoiceMessageQuery {
+  strategy?: RoutingStrategy;
+  /** BCP-47 hint; omitted means auto-detect. */
+  language?: string;
+  /** 'true' returns the transcript without dispatching it. */
+  transcribeOnly?: 'true' | 'false';
 }
 
 export interface SynthesizeRequest {
@@ -171,6 +198,7 @@ export interface ApiEndpoints {
   'GET /api/audio/status': { body: never; payload: AudioStatusPayload };
   'GET /api/speech/status': { body: never; payload: SpeechStatusPayload };
   'POST /api/speech': { body: SynthesizeRequest; payload: SpeechClip };
+  'POST /api/projects/:id/room/voice': { body: ArrayBuffer; payload: VoiceMessagePayload };
 
   'POST /api/agents': { body: CreateAgentRequest; payload: Agent };
   'GET /api/agents': { body: never; payload: Agent[] };

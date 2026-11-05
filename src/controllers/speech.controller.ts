@@ -2,6 +2,9 @@ import { NextFunction, Request, Response } from 'express';
 import { env } from '../config/env';
 import { speechService } from '../speech/speech.service';
 import { speechRegistry } from '../speech/speech.registry';
+import { sttService } from '../speech/stt.service';
+import { projectService } from '../services/project.service';
+import { orchestratorService, RoutingStrategy } from '../services/orchestrator.service';
 import { AudioFormat } from '../speech/speech.types';
 import { sendSuccess } from '../utils/api-response';
 import { ValidationError } from '../utils/app-error';
@@ -61,13 +64,64 @@ export class SpeechController {
     }
   }
 
-  /** GET /api/speech/status — which voice providers are usable. */
+  /**
+   * POST /api/projects/:id/room/voice
+   * Body: raw audio bytes, with Content-Type set to the recording's type.
+   * Query: ?strategy=&language=&transcribeOnly=
+   *
+   * Transcribes the operator's recording and, by default, dispatches it
+   * into the room as their message — one request for "talk to the team"
+   * rather than transcribe-then-post, which would leave a client holding
+   * a transcript it has to decide what to do with.
+   */
+  async voice(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const projectId = req.params.id;
+      await projectService.getById(projectId); // 404s before touching a provider
+
+      const audio = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const contentType = req.headers['content-type'] ?? '';
+      const language = typeof req.query.language === 'string' ? req.query.language : undefined;
+
+      // The roster doubles as recognition vocabulary; see SpeechToTextService.
+      const workspace = await projectService.getWorkspace(projectId);
+      const transcription = await sttService.transcribe(
+        audio,
+        String(contentType),
+        workspace.activeAgents,
+        language,
+      );
+
+      // Transcribe-only exists so a client can show the person what was
+      // heard and let them correct it before the agents act on it.
+      if (req.query.transcribeOnly === 'true') {
+        sendSuccess(res, { transcription, dispatched: null }, 201);
+        return;
+      }
+
+      const dispatched = await orchestratorService.dispatch(projectId, {
+        content: transcription.text,
+        ...(isStrategy(req.query.strategy) ? { strategy: req.query.strategy } : {}),
+      });
+
+      sendSuccess(res, { transcription, dispatched }, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /** GET /api/speech/status — which voice providers are usable, both directions. */
   status(_req: Request, res: Response, next: NextFunction): void {
     try {
       sendSuccess(res, {
         enabled: speechService.enabled,
         configured: speechService.isConfigured(),
         providers: speechRegistry.status(),
+        transcription: {
+          enabled: sttService.enabled,
+          configured: sttService.isConfigured(),
+          providers: sttService.status(),
+        },
       });
     } catch (err) {
       next(err);
@@ -76,6 +130,10 @@ export class SpeechController {
 }
 
 export const speechController = new SpeechController();
+
+function isStrategy(value: unknown): value is RoutingStrategy {
+  return value === 'directed' || value === 'round_robin' || value === 'broadcast';
+}
 
 function splitClip(clip: string): [string, AudioFormat] {
   const index = clip.lastIndexOf('.');

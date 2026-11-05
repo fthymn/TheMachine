@@ -17,6 +17,19 @@ function int(key: string, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+/** Narrows a free-form env value to a known option, falling back loudly. */
+function pick<T extends readonly string[]>(
+  value: string,
+  allowed: T,
+  fallback: T[number],
+): T[number] {
+  if ((allowed as readonly string[]).includes(value)) return value as T[number];
+  if (value) {
+    console.warn(`[Config] Unknown value "${value}" — using "${fallback}"`);
+  }
+  return fallback;
+}
+
 export const env = {
   port: int('PORT', 3000),
   nodeEnv: str('NODE_ENV', 'development'),
@@ -44,11 +57,13 @@ export const env = {
 
   /** Persistence driver selection. */
   storage: {
-    /** 'memory' = volatile; 'file' = JSON snapshot on disk. */
-    driver: (str('STORAGE_DRIVER', 'file') === 'memory' ? 'memory' : 'file') as
-      | 'memory'
-      | 'file',
+    /**
+     * 'sqlite' = real SQL database (default), 'file' = JSON snapshot,
+     * 'memory' = volatile. All three implement the same interfaces.
+     */
+    driver: pick(str('STORAGE_DRIVER', 'sqlite'), ['sqlite', 'file', 'memory'] as const, 'sqlite'),
     snapshotPath: str('STORAGE_SNAPSHOT_PATH', './.data/the-machine.json'),
+    sqlitePath: str('STORAGE_SQLITE_PATH', './.data/the-machine.db'),
   },
 
   /** Orchestration tuning. */

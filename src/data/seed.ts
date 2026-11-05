@@ -10,7 +10,7 @@ import { hasExistingData } from '../repositories';
 export async function seedDatabase(): Promise<void> {
   // With a durable driver, re-seeding on every boot would duplicate the
   // roster and pollute an in-progress session.
-  if (hasExistingData()) {
+  if (await hasExistingData()) {
     console.log('[Seed] Existing data restored — skipping seed');
     return;
   }

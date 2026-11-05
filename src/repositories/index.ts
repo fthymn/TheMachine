@@ -1,4 +1,6 @@
 import { env } from '../config/env';
+import { vectorStore } from '../memory/memory.store';
+import { MemoryRecord } from '../memory/vector.types';
 import { RepositoryContainer } from './repository.types';
 import {
   MemoryAgentRepository,
@@ -9,23 +11,32 @@ import {
   emptyDataset,
 } from './memory/memory.repositories';
 import { JsonSnapshotDriver } from './memory/json-snapshot.driver';
-import { vectorStore } from '../memory/memory.store';
-import { MemoryRecord } from '../memory/vector.types';
+import { SqliteDriver } from './sqlite/sqlite.driver';
 
 /**
  * repositories/index.ts
  * ------------------------------------------------------------------
- * Composition root for persistence. This is the one file that changes
- * when PostgreSQL arrives: build a different container, export it, done.
- * No service, controller or route is aware of the storage engine.
+ * Composition root for persistence. This is the one file that knows
+ * which storage engine is in use; no service, controller or route does.
  *
- * `initPersistence()` must run before the app serves traffic — it loads
- * any previous snapshot and installs the repositories.
+ * Three drivers ship, all behind the same interfaces:
+ *   sqlite — a real SQL database (default)
+ *   file   — JSON snapshot, useful for inspecting state by hand
+ *   memory — volatile, for tests
+ *
+ * Having more than one is not redundancy. An abstraction with a single
+ * implementation has never been tested, and the parity suite runs the
+ * same assertions against each driver to prove the contract holds.
  */
 
 let container: RepositoryContainer | null = null;
+
+/* --- Map-backed drivers (file / memory) --- */
 let dataset: MemoryDataset = emptyDataset();
 let snapshot: JsonSnapshotDriver | null = null;
+
+/* --- SQL driver --- */
+let sqlite: SqliteDriver | null = null;
 
 /** Accessor used by the service layer. Throws if called before init. */
 export function repos(): RepositoryContainer {
@@ -36,43 +47,47 @@ export function repos(): RepositoryContainer {
 }
 
 export async function initPersistence(): Promise<void> {
-  const useSnapshot = env.storage.driver === 'file';
+  switch (env.storage.driver) {
+    case 'sqlite': {
+      sqlite = new SqliteDriver(env.storage.sqlitePath);
+      container = sqlite.container();
+      vectorStore.import(sqlite.loadMemory());
+      break;
+    }
 
-  if (useSnapshot) {
-    snapshot = new JsonSnapshotDriver(env.storage.snapshotPath);
-    dataset = await snapshot.load();
-    console.log(`[Persistence] file driver — snapshot: ${env.storage.snapshotPath}`);
-  } else {
-    dataset = emptyDataset();
-    console.log('[Persistence] memory driver — state is not durable');
+    case 'file': {
+      snapshot = new JsonSnapshotDriver(env.storage.snapshotPath);
+      dataset = await snapshot.load();
+      console.log(`[Persistence] file driver — snapshot: ${env.storage.snapshotPath}`);
+      vectorStore.import((dataset.vectors ?? []) as MemoryRecord[]);
+      container = mapContainer(() => {
+        dataset.vectors = vectorStore.export();
+        snapshot?.scheduleFlush(dataset);
+      });
+      break;
+    }
+
+    case 'memory': {
+      dataset = emptyDataset();
+      console.log('[Persistence] memory driver — state is not durable');
+      vectorStore.import([]);
+      container = mapContainer(() => undefined);
+      break;
+    }
   }
-
-  // The vector store keeps its own in-process index; the dataset is
-  // where it is serialized from and restored into.
-  vectorStore.import((dataset.vectors ?? []) as MemoryRecord[]);
-
-  const onChange = (): void => {
-    dataset.vectors = vectorStore.export();
-    snapshot?.scheduleFlush(dataset);
-  };
-
-  container = {
-    agents: new MemoryAgentRepository(dataset.agents, onChange),
-    projects: new MemoryProjectRepository(dataset.projects, onChange),
-    teams: new MemoryTeamRepository(dataset.teams, onChange),
-    rooms: new MemoryRoomRepository(dataset.roomMeta, dataset.messages, onChange),
-  };
 }
 
-/** True when a previous snapshot was restored — lets the seeder skip itself. */
-export function hasExistingData(): boolean {
-  return dataset.projects.size > 0 || dataset.agents.size > 0;
-}
-
-/** Flushes pending writes. Call on SIGINT/SIGTERM. */
-export async function shutdownPersistence(): Promise<void> {
-  dataset.vectors = vectorStore.export();
-  await snapshot?.flush(dataset);
+/**
+ * True when a previous run's data was restored, so the seeder skips
+ * itself rather than duplicating the roster on every boot.
+ */
+export async function hasExistingData(): Promise<boolean> {
+  if (!container) return false;
+  const [projects, agents] = await Promise.all([
+    container.projects.findAll(),
+    container.agents.findAll(),
+  ]);
+  return projects.length > 0 || agents.length > 0;
 }
 
 /**
@@ -80,21 +95,47 @@ export async function shutdownPersistence(): Promise<void> {
  * they would otherwise only reach disk when something else changed.
  */
 export function persistMemory(): void {
+  if (sqlite) {
+    sqlite.saveMemory(vectorStore.export());
+    return;
+  }
   dataset.vectors = vectorStore.export();
   snapshot?.scheduleFlush(dataset);
 }
 
-/** Test hook: wipes state and reinstalls a pure in-memory container. */
+/** Flushes pending writes and closes handles. Call on SIGINT/SIGTERM. */
+export async function shutdownPersistence(): Promise<void> {
+  if (sqlite) {
+    // Writes are already committed; memory is the only thing batched.
+    sqlite.saveMemory(vectorStore.export());
+    sqlite.close();
+    sqlite = null;
+    return;
+  }
+  dataset.vectors = vectorStore.export();
+  await snapshot?.flush(dataset);
+}
+
+/** Test hook: wipes state and installs a pure in-memory container. */
 export function resetPersistenceForTests(): void {
-  dataset = emptyDataset();
+  sqlite = null;
   snapshot = null;
+  dataset = emptyDataset();
   vectorStore.import([]);
-  const noop = (): void => {};
-  container = {
-    agents: new MemoryAgentRepository(dataset.agents, noop),
-    projects: new MemoryProjectRepository(dataset.projects, noop),
-    teams: new MemoryTeamRepository(dataset.teams, noop),
-    rooms: new MemoryRoomRepository(dataset.roomMeta, dataset.messages, noop),
+  container = mapContainer(() => undefined);
+}
+
+/** Test hook: swaps in an arbitrary container, used by the parity suite. */
+export function usePersistenceForTests(custom: RepositoryContainer): void {
+  container = custom;
+}
+
+function mapContainer(onChange: () => void): RepositoryContainer {
+  return {
+    agents: new MemoryAgentRepository(dataset.agents, onChange),
+    projects: new MemoryProjectRepository(dataset.projects, onChange),
+    teams: new MemoryTeamRepository(dataset.teams, onChange),
+    rooms: new MemoryRoomRepository(dataset.roomMeta, dataset.messages, onChange),
   };
 }
 

@@ -126,6 +126,21 @@ export const env = {
     maxFileBytes: int('VAULT_MAX_FILE_BYTES', 2 * 1024 * 1024),
   },
 
+  /**
+   * Model identifiers for the seeded roster.
+   *
+   * Overridable because provider model names drift faster than this
+   * codebase does, and a stale one is not a cosmetic problem: the agent
+   * fails every turn with a 404 whose cause is not obvious from the room.
+   * Correcting one should be an env change, never a code edit.
+   */
+  seedModels: {
+    architect: str('SEED_MODEL_ARCHITECT', 'claude-opus-5'),
+    leadDeveloper: str('SEED_MODEL_LEAD_DEV', 'claude-sonnet-5-5'),
+    qa: str('SEED_MODEL_QA', 'gemini-2.5-pro'),
+    productManager: str('SEED_MODEL_PM', 'gpt-5'),
+  },
+
   /** API authentication. */
   auth: {
     /** Shared secret every request must present as a bearer token. */

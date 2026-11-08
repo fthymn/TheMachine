@@ -1,6 +1,7 @@
 import { agentService } from '../services/agent.service';
 import { projectService } from '../services/project.service';
 import { AgentProvider } from '../models';
+import { env } from '../config/env';
 import { hasExistingData } from '../repositories';
 
 /**
@@ -26,7 +27,7 @@ export async function seedDatabase(): Promise<void> {
       'weigh trade-offs explicitly, and produce clear architecture decision records. ' +
       'You favor simplicity over cleverness and always consider future integrations.',
     provider: AgentProvider.ANTHROPIC,
-    modelName: 'claude-opus-4-1',
+    modelName: env.seedModels.architect,
     isActive: true,
   });
 
@@ -38,7 +39,7 @@ export async function seedDatabase(): Promise<void> {
       'code following the architecture defined by the team architect. You review diffs ' +
       'rigorously and explain your implementation choices concisely.',
     provider: AgentProvider.ANTHROPIC,
-    modelName: 'claude-sonnet-4-6',
+    modelName: env.seedModels.leadDeveloper,
     isActive: true,
   });
 
@@ -50,7 +51,7 @@ export async function seedDatabase(): Promise<void> {
       'hunt for regressions, and validate API contracts against the spec. ' +
       'You report bugs with minimal reproduction steps.',
     provider: AgentProvider.GOOGLE,
-    modelName: 'gemini-2.5-pro',
+    modelName: env.seedModels.qa,
     isActive: true,
   });
 
@@ -62,15 +63,30 @@ export async function seedDatabase(): Promise<void> {
       'acceptance criteria. You prioritize ruthlessly, keep scope tight per sprint, ' +
       'and translate between technical and business language.',
     provider: AgentProvider.OPENAI,
-    modelName: 'gpt-5',
+    modelName: env.seedModels.productManager,
     isActive: true,
   });
 
+  /**
+   * A vault path only when vaults are configured.
+   *
+   * Vault roots are confined to VAULT_BASE_DIR, so seeding one
+   * unconditionally made a fresh install with no vault configured fail
+   * to boot at all — found by the boot test, which is why it exists. The
+   * room works without a vault; the agents simply have no notes to read.
+   */
   const project = await projectService.create({
     name: 'The Machine — Genesis',
     description: 'Bootstrap project used to validate the multi-agent orchestration core.',
-    obsidianVaultPath: '/vaults/the-machine',
+    ...(env.vault.baseDir ? { obsidianVaultPath: '.' } : {}),
   });
+
+  if (!env.vault.baseDir) {
+    console.log(
+      '[Seed] VAULT_BASE_DIR is not set, so the project has no vault. ' +
+        'Set it and give the project an obsidianVaultPath to let agents read and write notes.',
+    );
+  }
 
   await projectService.assignTeam(project.id, {
     name: 'Core Build Squad',
@@ -84,4 +100,8 @@ export async function seedDatabase(): Promise<void> {
   });
 
   console.log(`[Seed] Project "${project.name}" created with 4 agents (id: ${project.id})`);
+  console.log(
+    '[Seed] Model names come from SEED_MODEL_* and drift with the providers. ' +
+      'If an agent fails every turn with a 404, check its modelName first.',
+  );
 }

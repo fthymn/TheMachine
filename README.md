@@ -13,7 +13,7 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 263 cases, 414 assertions, no external services
+npm test                 # 267 cases, no external services required
 ```
 
 ```bash
@@ -298,7 +298,7 @@ does not implement is harder to catch than a bug, and more expensive to trust.
 npm test
 ```
 
-263 test cases and 414 assertions on `node:test`, no test framework and no running services. Notably:
+267 test cases on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.
@@ -323,6 +323,11 @@ npm test
   the entire suite while sending a parameter the provider ignores.
 - **The parity suite runs against all three drivers** and asserts at the repository layer,
   not only through the service that normalizes driver differences away.
+- **The boot sequence** is exercised end to end against a real SQLite file — auth check,
+  persistence, migrations, seeding, tool registration, restart without re-seeding, floor
+  release on shutdown — in the same order `server.ts` performs them. It does not cover the
+  Express listener, and does not pretend to; it caught a regression where a fresh install
+  with no vault configured could not boot at all.
 
 ## Roadmap
 

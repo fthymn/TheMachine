@@ -38,6 +38,11 @@ The image runs the test suite as a build step, so the artifact that ships is the
 passed. It carries no default `API_TOKEN`: the server refuses to start without one, which is
 what keeps an unset variable from opening the API.
 
+One known gap: no `package-lock.json` is committed, so the first `npm install` resolves a
+fresh tree. The Docker build and CI prefer `npm ci` when a lockfile is present and fall back
+rather than failing a clean clone — commit the lockfile from your first install to make
+builds reproducible.
+
 ## Project Structure
 
 ```

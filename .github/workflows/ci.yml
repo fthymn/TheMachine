@@ -15,9 +15,18 @@ jobs:
         with:
           # node:sqlite, the default storage driver, needs 22.5+.
           node-version: '22'
-          cache: npm
 
-      - run: npm ci
+      # `npm ci` needs a lockfile, which this repository does not commit
+      # yet. Prefer it when present so CI is reproducible, and fall back
+      # rather than failing a fresh clone.
+      - name: Install
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::warning::No package-lock.json — commit one for reproducible installs"
+            npm install
+          fi
 
       # Typecheck separately from the build, so a type error is reported
       # as a type error rather than as a missing output file.

@@ -6,8 +6,15 @@ FROM node:22-bookworm-slim AS build
 WORKDIR /app
 
 # Dependencies first, so a source change does not reinstall them.
+#
+# `npm ci` requires a lockfile and this repository does not commit one
+# yet, so the build generates one on first use and prefers it when
+# present. `npm ci` is the right command once the lockfile is committed
+# — it is reproducible and refuses to silently resolve a different
+# tree — and falling back rather than failing keeps a fresh clone
+# buildable.
 COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev && cp -R node_modules /runtime_modules && npm ci
+RUN if [ -f package-lock.json ]; then       npm ci --omit=dev;     else       echo "No package-lock.json: resolving fresh. Commit the lockfile for reproducible builds." &&       npm install --omit=dev;     fi  && cp -R node_modules /runtime_modules  && if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
 COPY tsconfig.json ./
 COPY src ./src

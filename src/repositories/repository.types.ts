@@ -30,7 +30,15 @@ export interface IRepository<T> {
 }
 
 export interface IAgentRepository extends IRepository<Agent> {
-  /** Batch lookup — one query instead of N round trips against a real DB. */
+  /**
+   * Batch lookup — one query instead of N round trips against a real DB.
+   *
+   * Returns the matching set, in no guaranteed order: SQL's `IN` yields
+   * rowid order, and duplicates collapse. Callers that need the ids in
+   * the order they asked for — roster order drives turn-taking — get
+   * that from AgentService.getManyByIds, which is where the guarantee
+   * belongs and where it is tested.
+   */
   findByIds(ids: EntityId[]): Promise<Agent[]>;
 }
 

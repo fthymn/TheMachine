@@ -200,6 +200,37 @@ test('the iteration cap forbids tools on the final round so a looping model must
   assert.equal(result.turns[0].status, 'spoke');
 });
 
+test('a provider without tool_choice has tools dropped on the final round', async () => {
+  resetRegistries();
+  toolRegistry.register(recordingTool('vault_read').tool);
+
+  // Ollama has no tool_choice, so forbidding is impossible and dropping
+  // is the only thing that actually forces an answer. Claiming support
+  // it does not have left the guard inert for that provider — and the
+  // adapter test could not see it, because its if/else chain had no
+  // branch for ollama.
+  const runtime = new ScriptedRuntime(
+    AgentProvider.OLLAMA,
+    Array.from({ length: 20 }, () => ({
+      content: 'again',
+      toolCalls: [{ id: 'c', name: 'vault_read', arguments: { path: 'x.md' } }],
+    })),
+    false, // supportsToolChoice
+  );
+  runtimeRegistry.register(runtime);
+
+  const { projectId, agents } = await freshProject();
+  await agentService.update(agents[0].id, { provider: AgentProvider.OLLAMA });
+
+  const result = await orchestratorService.dispatch(projectId, { content: 'loop' });
+
+  const final = runtime.seen[runtime.seen.length - 1];
+  assert.equal(final.tools, undefined, 'tools are dropped, since they cannot be forbidden');
+  assert.equal(final.toolChoice, undefined);
+  assert.ok(runtime.seen.length <= 6, `calls: ${runtime.seen.length}`);
+  assert.equal(result.turns[0].status, 'spoke');
+});
+
 test('earlier rounds are allowed to call tools', async () => {
   resetRegistries();
   toolRegistry.register(recordingTool('vault_read').tool);

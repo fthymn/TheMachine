@@ -1,6 +1,3 @@
-import { promises as fs } from 'fs';
-import path from 'path';
-import os from 'os';
 import { AgentProvider, Agent, RoomMessage } from '../../src/models';
 import { resetPersistenceForTests } from '../../src/repositories';
 import { agentService } from '../../src/services/agent.service';
@@ -15,12 +12,21 @@ import {
   ToolCall,
 } from '../../src/runtime/runtime.types';
 
-/** The seed roster, as a fixture. */
+/**
+ * The seed roster, plus two extras.
+ *
+ * The extras exist so a test can build a roster larger than
+ * MAX_TURNS_PER_DISPATCH: with four agents and a cap of four, the
+ * truncation path produced nothing and the test that claimed to cover
+ * it asserted against an empty case.
+ */
 export const ROSTER: Array<[string, string, AgentProvider]> = [
   ['Claude Opus', 'Software Architect', AgentProvider.ANTHROPIC],
   ['Claude Sonnet', 'Lead Developer', AgentProvider.ANTHROPIC],
   ['Gemini', 'QA Tester', AgentProvider.GOOGLE],
   ['GPT', 'Product Manager', AgentProvider.OPENAI],
+  ['Claude Haiku', 'Technical Writer', AgentProvider.ANTHROPIC],
+  ['Llama', 'Site Reliability', AgentProvider.OLLAMA],
 ];
 
 /**
@@ -29,11 +35,23 @@ export const ROSTER: Array<[string, string, AgentProvider]> = [
  * well as what it did with the reply.
  */
 export class ScriptedRuntime implements IAgentRuntime {
+  /**
+   * Streamed requests — the room's turns.
+   *
+   * Kept separate from `completions` because the background summarizer
+   * uses complete(), and when it is pointed at the same provider a test
+   * counting "provider calls" silently counted that too. One suite
+   * chased a phantom seventh call before this split existed.
+   */
   readonly seen: CompletionRequest[] = [];
+  /** Non-streaming requests: summarization, and anything else off the turn path. */
+  readonly completions: CompletionRequest[] = [];
 
   constructor(
     readonly provider: AgentProvider,
     private readonly script: Array<{ content?: string; toolCalls?: ToolCall[]; throws?: string }> = [],
+    /** Set false to stand in for a provider with no tool_choice, like Ollama. */
+    readonly supportsToolChoice: boolean = true,
   ) {}
 
   isConfigured(): boolean {
@@ -41,7 +59,7 @@ export class ScriptedRuntime implements IAgentRuntime {
   }
 
   async complete(request: CompletionRequest): Promise<CompletionResult> {
-    this.seen.push(structuredClone(request));
+    this.completions.push(structuredClone(request));
     const next = this.script.shift() ?? {};
     if (next.throws) throw new Error(next.throws);
     return this.result(next.content ?? 'ok', next.toolCalls ?? []);
@@ -92,24 +110,17 @@ export function recordingTool(name = 'test_tool') {
   };
 }
 
-/**
- * Creates a real vault directory under a real VAULT_BASE_DIR and points
- * the config at it.
+/*
+ * `makeConfinedVault` used to live here. It was called from nowhere and
+ * was unsound twice over: it set VAULT_BASE_DIR with no restore, and
+ * busting the require cache for config/env created a *second* live env
+ * object while every already-loaded module kept a reference to the
+ * first — so the mutation had no effect on them and any module loaded
+ * afterwards disagreed with every module loaded before.
  *
- * Vault roots arrive over the API, so they are confined to
- * VAULT_BASE_DIR — a test that wants a vault has to satisfy the same
- * check production does, rather than asserting against a path that no
- * longer resolves.
+ * The vault tests construct VaultService directly with an explicit base
+ * directory instead, which needs no global mutation at all.
  */
-export async function makeConfinedVault(name = 'notes'): Promise<string> {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-base-'));
-  const vault = path.join(base, name);
-  await fs.mkdir(vault, { recursive: true });
-  process.env.VAULT_BASE_DIR = base;
-  // env is read at import time, so the cached module has to be dropped.
-  delete require.cache[require.resolve('../../src/config/env')];
-  return vault;
-}
 
 /** Fresh in-memory persistence plus a one-agent or full-roster project. */
 export async function freshProject(

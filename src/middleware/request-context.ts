@@ -51,20 +51,33 @@ export function requestLogger(req: Request, res: Response, next: NextFunction): 
  * there is no schema library here: the one gap was the shape of the
  * envelope, not the fields inside it.
  */
+const REDACTED = '[redacted]';
+
 /** Query parameters whose values must never reach a log. */
 const SECRET_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey']);
 
 /** Keeps the path and the shape of the query, drops secret values. */
 export function redactUrl(url: string): string {
+  // Called from the error handler before sendError, so a request
+  // without originalUrl would have thrown there and collapsed the JSON
+  // envelope guarantee into Express's default HTML error page.
+  if (typeof url !== 'string') return '';
+
   const split = url.indexOf('?');
   if (split < 0) return url;
 
   const path = url.slice(0, split);
   const params = new URLSearchParams(url.slice(split + 1));
   for (const key of [...params.keys()]) {
-    if (SECRET_PARAMS.has(key.toLowerCase())) params.set(key, '[redacted]');
+    if (SECRET_PARAMS.has(key.toLowerCase())) params.set(key, REDACTED);
   }
-  const query = params.toString();
+  // Rebuilt by hand: URLSearchParams.toString() percent-encodes the
+  // marker to %5Bredacted%5D, which cannot be grepped for.
+  const query = [...params.entries()]
+    .map(([key, value]) =>
+      value === REDACTED ? `${key}=${REDACTED}` : `${encodeURIComponent(key)}=${encodeURIComponent(value)}`,
+    )
+    .join('&');
   return query ? `${path}?${query}` : path;
 }
 

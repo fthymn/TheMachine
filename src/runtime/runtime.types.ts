@@ -126,6 +126,17 @@ export type StreamEvent =
 export interface IAgentRuntime {
   readonly provider: AgentProvider;
 
+  /**
+   * False when the provider has no way to declare tools and forbid
+   * their use in the same request.
+   *
+   * The orchestrator's iteration cap needs one of the two: declare and
+   * forbid, or drop. Ollama's API has no tool_choice, so claiming
+   * support it does not have left a looping model free to keep
+   * requesting tools on the round that was supposed to force an answer.
+   */
+  readonly supportsToolChoice: boolean;
+
   /** False when credentials/host are missing, so we can fail fast with a clear message. */
   isConfigured(): boolean;
 

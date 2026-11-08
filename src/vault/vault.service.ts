@@ -41,6 +41,9 @@ export interface VaultSearchHit {
  * confined to VAULT_BASE_DIR before a VaultService is ever constructed.
  */
 export class VaultService {
+  /** In-flight writes per absolute path; see serialize(). */
+  private static readonly writeQueue = new Map<string, Promise<void>>();
+
   /** Extensions a vault may contain. Applied to reads as well as writes. */
   private static readonly READABLE = new Set(['.md', '.markdown', '.txt', '.canvas']);
 
@@ -106,23 +109,73 @@ export class VaultService {
 
   async write(relativePath: string, content: string): Promise<void> {
     const target = await this.resolveForWrite(relativePath);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await this.assertNotSymlink(target, relativePath);
-    await this.writeAtomic(target, content);
+    // Serialized with append on the same note, so a replace cannot land
+    // between an append's read and its rename.
+    await this.serialize(target, async () => {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await this.assertNotSymlink(target, relativePath);
+      await this.writeAtomic(target, content);
+    });
   }
 
-  /** Appends, creating the file when absent — the common "log a decision" case. */
+  /**
+   * Appends, creating the file when absent — the common "log a decision" case.
+   *
+   * Read-modify-write rather than appendFile, so this goes through the
+   * same rename that closes the symlink window. That trade costs
+   * `O_APPEND`'s atomicity, so it is bought back two ways:
+   *
+   *   - a read failure other than ENOENT aborts instead of being read as
+   *     "the file is empty". Without that, one EIO turned a note holding
+   *     every decision record into just the newest line — in the one
+   *     tool whose description promises earlier content is never lost.
+   *   - writes to the same note are serialized per path, because two
+   *     concurrent appends would otherwise both read the old content and
+   *     the second rename would discard the first entry entirely. For a
+   *     decision log, losing an entry is worse than interleaving one.
+   */
   async append(relativePath: string, content: string): Promise<void> {
     const target = await this.resolveForWrite(relativePath);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await this.assertNotSymlink(target, relativePath);
+    await this.serialize(target, async () => {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await this.assertNotSymlink(target, relativePath);
 
-    // Read-modify-write rather than appendFile, so this goes through the
-    // same rename that closes the symlink window below. Note-sized files
-    // only, and already bounded by maxFileBytes.
-    const existing = await fs.readFile(target, 'utf-8').catch(() => '');
-    const addition = content.endsWith('\n') ? content : `${content}\n`;
-    await this.writeAtomic(target, existing + addition);
+      const existing = await fs.readFile(target, 'utf-8').catch((err: unknown) => {
+        if ((err as { code?: string }).code === 'ENOENT') return '';
+        throw err;
+      });
+      const addition = content.endsWith('\n') ? content : `${content}\n`;
+      await this.writeAtomic(target, existing + addition);
+    });
+  }
+
+  /**
+   * Runs `work` with exclusive access to one path.
+   *
+   * A promise chain per path, which is enough because the vault is
+   * reached from one process. The dispatch lock does not help here: it
+   * is per project, and two projects can share a vault root under
+   * VAULT_BASE_DIR.
+   */
+  private async serialize<T>(target: string, work: () => Promise<T>): Promise<T> {
+    const previous = VaultService.writeQueue.get(target) ?? Promise.resolve();
+    const run = previous.then(work, work);
+
+    // Kept settled-only so a rejection does not poison the next caller.
+    const chained = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    VaultService.writeQueue.set(target, chained);
+    try {
+      return await run;
+    } finally {
+      // Release the key once this is the tail, so the map does not grow
+      // one entry per note written for the life of the process.
+      if (VaultService.writeQueue.get(target) === chained) {
+        VaultService.writeQueue.delete(target);
+      }
+    }
   }
 
   /**
@@ -141,8 +194,16 @@ export class VaultService {
    */
   private async writeAtomic(target: string, content: string): Promise<void> {
     const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    // The existing file's permissions, so a note the operator made
+    // private does not come back world-readable from the umask.
+    const mode = await fs
+      .stat(target)
+      .then((stat: { mode: number }) => stat.mode & 0o777)
+      .catch(() => undefined);
+
     try {
       await fs.writeFile(temp, content, { encoding: 'utf-8', flag: 'wx' });
+      if (mode !== undefined) await fs.chmod(temp, mode);
       await fs.rename(temp, target);
     } catch (err) {
       await fs.rm(temp, { force: true }).catch(() => undefined);
@@ -156,10 +217,15 @@ export class VaultService {
     // the boundary check at all — which an adversarial test caught after
     // the read path was already fixed. Validating the root explicitly
     // means every entry point goes through the same gate.
-    const start = subfolder ? await this.resolveExisting(subfolder) : await this.resolveRoot();
+    const root = await this.resolveRoot();
+    const start = subfolder ? await this.resolveExisting(subfolder) : root;
     const found: string[] = [];
     await this.walk(start, found, 0);
-    return found.map((abs) => path.relative(start, abs)).sort();
+    // Relative to the vault root, not to the subfolder: the tool schema
+    // and this method both promise root-relative paths, and feeding a
+    // subfolder-relative one back to vault_read gave "not found" — a
+    // broken round trip in the documented workflow.
+    return found.map((abs) => path.relative(root, abs)).sort();
   }
 
   /** Resolves and re-validates the vault root itself. */
@@ -286,15 +352,14 @@ export class VaultService {
     if (!stat.isFile()) {
       throw new AppError(`Not a regular file: ${original}`, 400);
     }
-    // A hard link is indistinguishable from the file itself to lstat, so
-    // the only signal is the link count. Writing through one modifies an
-    // inode that may live outside the vault.
-    if (stat.nlink > 1) {
-      throw new AppError(
-        `Refusing to write through a hard link (${stat.nlink} links): ${original}`,
-        403,
-      );
-    }
+    // Hard links are deliberately NOT refused here.
+    //
+    // lstat cannot tell an escaping link from two notes linked inside
+    // the vault, so a link count over one blocked legitimate writes
+    // permanently. writeAtomic already defeats the escape: rename
+    // replaces the directory entry rather than writing through it, so
+    // the outside inode is detached, not modified. Checking nlink as
+    // well was redundant and harmful.
   }
 
   private assertExtension(relativePath: string, allowed: Set<string>, verb: string): void {

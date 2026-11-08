@@ -103,6 +103,10 @@ export class InMemoryVectorStore implements IVectorStore {
   }
 
   import(records: MemoryRecord[]): void {
+    // Reset with the index: the latch is about one loaded dataset, and
+    // leaving it set meant a test (or a reload) after the first mismatch
+    // never saw the warning again.
+    this.warnedDimensions = false;
     this.byProject.clear();
     for (const record of records) {
       const bucket = this.byProject.get(record.projectId) ?? [];

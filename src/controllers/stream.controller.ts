@@ -75,6 +75,7 @@ export class StreamController {
      * `message.created` would leave the client's transcript wrong.
      */
     let stalled = false;
+    let awaitingDrain = false;
     const write = (event: RoomEvent): void => {
       if (res.destroyed) return;
       if (stalled && event.type === 'turn.delta') return;
@@ -83,21 +84,39 @@ export class StreamController {
         `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
       );
       stalled = !ready;
-      if (!ready) res.once('drain', () => (stalled = false));
+
+      // One listener, not one per stalled write. Without the guard a
+      // backed-up socket accumulated a 'drain' handler per event —
+      // past ten, Node warns about a leak — and cleanup removed none.
+      if (!ready && !awaitingDrain) {
+        awaitingDrain = true;
+        res.once('drain', () => {
+          awaitingDrain = false;
+          stalled = false;
+        });
+      }
     };
 
     // Registered before the first write, so a disconnect at any point
     // from here on is cleaned up.
+    // Declared with `let` above cleanup rather than as consts below it:
+    // cleanup closes over both, and a `const` declared afterwards is in
+    // its temporal dead zone until initialised — one inserted statement
+    // between the two would turn cleanup into a ReferenceError and skip
+    // the teardown entirely.
+    let unsubscribe: () => void = () => undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+
     let cleanedUp = false;
     const cleanup = (): void => {
       if (cleanedUp) return;
       cleanedUp = true;
-      clearInterval(heartbeat);
+      if (heartbeat) clearInterval(heartbeat);
       unsubscribe();
     };
 
-    const unsubscribe = roomEvents.subscribe(projectId, write);
-    const heartbeat = setInterval(() => {
+    unsubscribe = roomEvents.subscribe(projectId, write);
+    heartbeat = setInterval(() => {
       if (res.destroyed) return cleanup();
       res.write(': ping\n\n');
     }, HEARTBEAT_MS);

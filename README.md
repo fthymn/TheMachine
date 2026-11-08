@@ -13,7 +13,7 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 277 cases, no external services required
+npm test                 # 293 cases, no external services required
 ```
 
 ```bash
@@ -319,13 +319,39 @@ not an exotic one. Writing the regression test for it then exposed a gap the fix
 — `list()` and `search()` used the vault root directly and skipped the boundary check
 entirely, which only the adversarial version of the test could surface.
 
+A second reviewer then read the remediation itself, on the grounds that 1,500 lines of fix
+code is 1,500 lines nobody has reviewed. It found more than the original audit did in some
+respects, and the worst of it was mine:
+
+- **Pinning `senderType` closed half the impersonation hole.** `senderId` still came from the
+  request, and the transcript builder keys self-detection on the id — so an agent id, public
+  from `GET /api/agents`, was enough to write a line that rendered to that agent as its own
+  earlier words and to everyone else under its name, then went into long-term memory the same
+  way. The comment above it asserted this was impossible.
+- **The atomic-write fix made `append` destroy notes.** Read-modify-write treated any read
+  failure as "the file is empty", so one I/O error reduced a note holding every decision
+  record to its newest line — in the one tool whose description promises earlier content is
+  never lost. It also lost whole entries under concurrency, because the rewrite had traded
+  away `O_APPEND`'s atomicity without replacing it.
+- **The floor-clearing `finally` re-created the bug the whole remediation targeted.** It
+  awaited a storage write before releasing the dispatch lock, so a stalled write bricked a
+  room exactly the way a stalled socket used to.
+- **Seven regression tests could not fail.** Each was verified by reverting its fix and
+  re-running. Two asserted through a service that rejects the input before the repository
+  code under test is reached; one asserted against a mock that never produced the condition;
+  one had no assertion at all for a quarter of its cases; one tested a guard rather than the
+  ordering in its name; one exercised an empty case its own comment admitted was empty. A
+  regression test that cannot fail is worse than no test, because it is cited as proof.
+
+Both reviews are in the git log with the reasoning for each fix.
+
 ## Testing
 
 ```bash
 npm test
 ```
 
-277 test cases on `node:test`, no test framework and no running services. Notably:
+293 test cases on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.
@@ -348,8 +374,9 @@ npm test
 - **Request field names** are asserted per vendor — `max_tokens` vs `max_completion_tokens`
   vs `maxOutputTokens` vs `options.num_predict`. Without this, renaming any of them passed
   the entire suite while sending a parameter the provider ignores.
-- **The parity suite runs against all three drivers** and asserts at the repository layer,
-  not only through the service that normalizes driver differences away.
+- **The parity suite runs against all three drivers.** Where a guarantee belongs to the
+  service rather than the repository — batch-lookup ordering is the only one — the test says
+  so and asserts it there, instead of implying the drivers provide it.
 - **The boot sequence** is exercised end to end against a real SQLite file — auth check,
   persistence, migrations, seeding, tool registration, restart without re-seeding, floor
   release on shutdown — in the same order `server.ts` performs them. It does not cover the

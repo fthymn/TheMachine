@@ -23,6 +23,25 @@ async function tempDir(prefix: string): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
 
+/** Restores process.env to whatever it was before a test touched it. */
+const ENV_KEYS = [
+  'API_TOKEN', 'ALLOW_UNAUTHENTICATED', 'NODE_ENV', 'STORAGE_DRIVER',
+  'STORAGE_SQLITE_PATH', 'STORAGE_SNAPSHOT_PATH', 'MCP_CONFIG_PATH',
+  'VAULT_BASE_DIR', 'MEMORY_ENABLED', 'SPEECH_ENABLED', 'STT_ENABLED',
+];
+const ORIGINAL_ENV: Record<string, string | undefined> = Object.fromEntries(
+  ENV_KEYS.map((key) => [key, process.env[key]]),
+);
+
+function restoreEnv(): void {
+  // Without this, test 2 setting NODE_ENV=staging left it set for tests
+  // 3 and 4 — which happened to be harmless and would not stay that way.
+  for (const [key, value] of Object.entries(ORIGINAL_ENV)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
+
 /**
  * Re-imports the modules that read env at import time.
  *
@@ -31,8 +50,15 @@ async function tempDir(prefix: string): Promise<string> {
  * stale module keeps the previous configuration and the test silently
  * exercises the wrong thing. That is how this helper first reported an
  * empty MCP status: mcp.manager was still holding the old env.
+ *
+ * It is deliberately broad for the same reason: a module left out keeps
+ * a reference to the previous graph, so `memoryService` would hold the
+ * old `vectorStore` while `repositories` was rebuilt. These tests also
+ * disable memory and speech, which keeps the blast radius small, but the
+ * list is the actual guarantee.
  */
 function freshModules(env: Record<string, string | undefined>) {
+  restoreEnv();
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -51,6 +77,15 @@ function freshModules(env: Record<string, string | undefined>) {
     '../src/vault/vault.provider',
     '../src/mcp/mcp.manager',
     '../src/mcp/mcp.client',
+    '../src/memory/memory.service',
+    '../src/memory/ollama.embeddings',
+    '../src/services/orchestrator.service',
+    '../src/vault/vault.service',
+    '../src/vault/vault.tools',
+    '../src/events/room-events',
+    '../src/speech/speech.service',
+    '../src/speech/stt.service',
+    '../src/middleware/request-context',
   ]) {
     delete require.cache[require.resolve(id)];
   }
@@ -238,3 +273,12 @@ function silenceLogs(): { restore: () => void } {
     },
   };
 }
+
+test('the environment is left as it was found', () => {
+  // Guards the helper itself: a leaked NODE_ENV or STORAGE_DRIVER would
+  // silently reconfigure whatever ran next.
+  restoreEnv();
+  for (const key of ENV_KEYS) {
+    assert.equal(process.env[key], ORIGINAL_ENV[key], key);
+  }
+});

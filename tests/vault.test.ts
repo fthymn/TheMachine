@@ -247,22 +247,96 @@ test('a vault root swapped for a symlink after validation is caught', async () =
   );
 });
 
-test('writing through a hard link is refused', async () => {
+test('a hard link out of the vault is detached, not written through', async () => {
   const { root, registry } = await makeVault();
   const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-hard-'));
   const target = path.join(outside, 'target.md');
   await fs.writeFile(target, 'ORIGINAL');
-  // lstat cannot tell a hard link from the file itself, so the only
-  // signal is the link count.
   await fs.link(target, path.join(root, 'hard.md'));
 
   const result = await registry.execute(
-    { id: '1', name: 'vault_write', arguments: { path: 'hard.md', content: 'PWNED' } },
+    { id: '1', name: 'vault_write', arguments: { path: 'hard.md', content: 'NEW' } },
     ctx,
   );
-  assert.equal(result.isError, true);
-  assert.match(result.content, /hard link/);
-  assert.equal(await fs.readFile(target, 'utf-8'), 'ORIGINAL');
+
+  // The write succeeds, which is the point: refusing it on link count
+  // also refused two notes hard-linked *inside* the vault, permanently.
+  // rename replaces the directory entry rather than writing through it,
+  // so the outside inode is detached instead of modified.
+  assert.equal(result.isError, false, result.content);
+  assert.equal(await fs.readFile(target, 'utf-8'), 'ORIGINAL', 'the outside file is untouched');
+  // The tool stamps the author, so the note is NEW plus that footer.
+  assert.match(await fs.readFile(path.join(root, 'hard.md'), 'utf-8'), /NEW/);
+});
+
+test('two notes hard-linked inside the vault stay writable', async () => {
+  const { root, vault } = await makeVault();
+  await fs.writeFile(path.join(root, 'a.md'), 'one');
+  await fs.link(path.join(root, 'a.md'), path.join(root, 'b.md'));
+
+  // The nlink check could not tell this from an escape, so it blocked
+  // both forever.
+  await assert.doesNotReject(() => vault.write('b.md', 'two'));
+  await assert.doesNotReject(() => vault.append('b.md', 'three'));
+});
+
+test('concurrent appends do not lose an entry', async () => {
+  const { root, vault } = await makeVault();
+  await vault.write('log.md', 'base');
+
+  // Read-modify-write replaced O_APPEND's atomicity, so without
+  // per-path serialization the second rename discarded the first entry
+  // — in the one tool whose description promises nothing is lost.
+  await Promise.all([
+    vault.append('log.md', 'FIRST'),
+    vault.append('log.md', 'SECOND'),
+    vault.append('log.md', 'THIRD'),
+  ]);
+
+  const body = await fs.readFile(path.join(root, 'log.md'), 'utf-8');
+  for (const entry of ['base', 'FIRST', 'SECOND', 'THIRD']) {
+    assert.match(body, new RegExp(entry), `lost: ${entry}`);
+  }
+});
+
+test('a read failure other than ENOENT aborts the append instead of truncating', async () => {
+  const { root, vault } = await makeVault();
+  await vault.write('decisions.md', 'D1\nD2\nD3');
+
+  const real = fs.readFile;
+  (fs as { readFile: unknown }).readFile = async (p: unknown, ...rest: unknown[]) => {
+    if (String(p).endsWith('decisions.md')) {
+      const err = new Error('simulated I/O failure') as Error & { code: string };
+      err.code = 'EIO';
+      throw err;
+    }
+    return (real as (...a: unknown[]) => unknown)(p, ...rest);
+  };
+
+  try {
+    await assert.rejects(() => vault.append('decisions.md', 'D4'));
+  } finally {
+    (fs as { readFile: unknown }).readFile = real;
+  }
+
+  // Treating a failed read as "the file is empty" turned a note holding
+  // every decision into just the newest line.
+  const body = await fs.readFile(path.join(root, 'decisions.md'), 'utf-8');
+  assert.match(body, /D1/);
+  assert.match(body, /D3/);
+});
+
+test('a note keeps its permissions across a write', async () => {
+  const { root, vault } = await makeVault();
+  const notePath = path.join(root, 'private.md');
+  await fs.writeFile(notePath, 'secret', { mode: 0o600 });
+
+  await vault.write('private.md', 'still secret');
+
+  // The temp file would otherwise take the umask, so a note the
+  // operator made private came back world-readable.
+  const mode = (await fs.stat(notePath)).mode & 0o777;
+  assert.equal(mode, 0o600, `mode became ${mode.toString(8)}`);
 });
 
 test('a filesystem error other than ENOENT is reported, not swallowed', async () => {

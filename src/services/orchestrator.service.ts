@@ -104,6 +104,11 @@ export class OrchestratorService {
     // was written into the durable transcript as that agent's own
     // utterance — and rendered back to it as its own `assistant` turn.
     // Agents speak through turns, never through this endpoint.
+    if (input.senderId && input.senderId !== HUMAN_SENDER_ID) {
+      throw new ValidationError(
+        '"senderId" is not client-writable — a message posted here is the operator\'s',
+      );
+    }
     if (input.senderType && input.senderType !== 'human') {
       throw new ValidationError(
         '"senderType" must be "human" — agent and system messages are not client-writable',
@@ -122,17 +127,24 @@ export class OrchestratorService {
     try {
       return await this.runDispatch(projectId, input);
     } finally {
-      // The floor is released here rather than at the end of the turn
-      // loop: a throw anywhere in runDispatch used to leave
-      // activeSpeakerId pinned to whoever was speaking, and no code path
-      // ever cleared it — the room reported someone holding the mic
-      // forever.
-      await projectService
+      // The lock is released first and nothing in here is awaited.
+      //
+      // The previous version awaited setActiveSpeaker before deleting
+      // the lock, which re-created the very failure the provider
+      // cancellation work was written to eliminate, one layer up: a
+      // storage call that never settles meant the lock was never
+      // released and the room returned 409 for good. A stalled write
+      // must not be able to brick a room either.
+      this.locks.delete(projectId);
+      roomEvents.publish({ type: 'dispatch.finished', projectId });
+
+      // Best-effort, and deliberately not awaited: a dispatch that threw
+      // would otherwise leave activeSpeakerId pinned to whoever was
+      // speaking, and no other code path clears it.
+      void projectService
         .setActiveSpeaker(projectId, null)
         .then((meta) => roomEvents.publish({ type: 'room.updated', projectId, meta }))
         .catch(() => undefined);
-      this.locks.delete(projectId);
-      roomEvents.publish({ type: 'dispatch.finished', projectId });
     }
   }
 
@@ -152,11 +164,17 @@ export class OrchestratorService {
       );
     }
 
-    // 1. Record the inbound message. senderId is informational only —
-    // senderType is pinned to 'human' above, so it cannot impersonate an
-    // agent whatever id is supplied.
+    // 1. Record the inbound message.
+    //
+    // Both fields are pinned, not just senderType. Pinning the type
+    // alone left the hole open: buildTranscript keys self-detection on
+    // senderId and speakerNames maps ids to agent names, so a request
+    // carrying an agent's id — public via GET /api/agents — produced a
+    // durable row that rendered to that agent as its own earlier words
+    // and to everyone else under its name, then went into long-term
+    // memory the same way. An operator's message is from the operator.
     const inbound = await projectService.pushRoomMessage(projectId, {
-      senderId: input.senderId ?? 'human',
+      senderId: HUMAN_SENDER_ID,
       senderType: 'human',
       content: input.content.trim(),
     });
@@ -367,6 +385,7 @@ export class OrchestratorService {
     traces: ToolTrace[],
     memory: string,
   ): Promise<{ result: CompletionResult; latencyMs: number }> {
+    const runtime = runtimeRegistry.get(agent.provider);
     const systemPrompt = this.composeSystemPrompt(agent, memory);
     const startedAt = Date.now();
 
@@ -378,17 +397,28 @@ export class OrchestratorService {
       const lastRound = iteration >= env.orchestration.maxToolIterations;
       const tools = toolRegistry.definitions();
 
+      /*
+       * Two ways to force an answer, because the providers differ.
+       *
+       * Anthropic and Google reject a request whose history still holds
+       * tool blocks when no tools are declared, so for them tools stay
+       * declared and are forbidden with tool_choice. Ollama has no
+       * tool_choice at all but does accept that history with tools
+       * omitted — so there, dropping them is the only option that
+       * actually forbids anything. Claiming tool_choice support
+       * everywhere left Ollama's forced round not forced.
+       */
+      const forbidTools = lastRound && runtime.supportsToolChoice;
+      const sendTools = tools.length > 0 && (!lastRound || runtime.supportsToolChoice);
+
       const result = await this.streamOnce(projectId, agent, {
         systemPrompt,
         messages: working,
         modelName: agent.modelName,
         maxTokens: env.orchestration.defaultMaxTokens,
-        // Tools stay declared on the final round and are forbidden
-        // instead. Dropping them while tool_use blocks remain in the
-        // history is rejected by Anthropic and Google, which would turn
-        // the loop guard into a failed turn — the opposite of forcing an
-        // answer.
-        ...(tools.length ? { tools, toolChoice: lastRound ? ('none' as const) : ('auto' as const) } : {}),
+        ...(sendTools
+          ? { tools, toolChoice: forbidTools ? ('none' as const) : ('auto' as const) }
+          : {}),
       });
 
       if (result.toolCalls.length === 0 || lastRound) {
@@ -546,12 +576,15 @@ export class OrchestratorService {
   private speakerNames(roster: Agent[]): Map<string, string> {
     const names = new Map<string, string>();
     for (const agent of roster) names.set(agent.id, `${agent.name} (${agent.title})`);
-    names.set('human', 'Operator (Human)');
+    names.set(HUMAN_SENDER_ID, 'Operator (Human)');
     return names;
   }
 }
 
 const STRATEGIES: RoutingStrategy[] = ['directed', 'round_robin', 'broadcast'];
+
+/** The only sender id a client may write under. */
+export const HUMAN_SENDER_ID = 'human';
 
 export const orchestratorService = new OrchestratorService();
 

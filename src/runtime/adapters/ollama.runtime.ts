@@ -35,6 +35,14 @@ interface OllamaResponse {
  */
 export class OllamaRuntime extends BaseRuntime {
   readonly provider = AgentProvider.OLLAMA;
+  /**
+   * Ollama's /api/chat takes no tool_choice.
+   *
+   * It also accepts a history containing tool messages with no `tools`
+   * declared — unlike Anthropic and Google — so the orchestrator can
+   * fall back to dropping tools for the forced-answer round.
+   */
+  readonly supportsToolChoice = false;
 
   isConfigured(): boolean {
     return Boolean(env.providers.ollama.baseUrl);

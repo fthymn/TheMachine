@@ -45,6 +45,9 @@ import {
 export abstract class BaseRuntime implements IAgentRuntime {
   abstract readonly provider: AgentProvider;
 
+  /** Overridden to false by a provider whose API has no tool_choice. */
+  readonly supportsToolChoice: boolean = true;
+
   abstract isConfigured(): boolean;
   abstract complete(request: CompletionRequest): Promise<CompletionResult>;
   abstract stream(request: CompletionRequest): AsyncIterable<StreamEvent>;
@@ -146,19 +149,32 @@ export abstract class BaseRuntime implements IAgentRuntime {
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
 
+    /**
+     * Arms the idle timeout, clamped to whatever is left of the absolute
+     * budget.
+     *
+     * Without the clamp the ceiling was not a ceiling: `touch()` only
+     * *checked* the deadline when a chunk arrived and then re-armed a
+     * full idle window, so the real bound was deadline + idle + one
+     * inter-chunk gap — and an operator setting PROVIDER_TIMEOUT_MS
+     * above PROVIDER_STREAM_DEADLINE_MS removed the deadline entirely.
+     */
     const armIdle = (): void => {
       if (disposed) return;
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => controller.abort(), env.orchestration.requestTimeoutMs);
-    };
 
-    const touch = (): void => {
-      if (Date.now() - startedAt > env.orchestration.streamDeadlineMs) {
+      const remaining = env.orchestration.streamDeadlineMs - (Date.now() - startedAt);
+      if (remaining <= 0) {
         controller.abort();
         return;
       }
-      armIdle();
+      idleTimer = setTimeout(
+        () => controller.abort(),
+        Math.min(env.orchestration.requestTimeoutMs, remaining),
+      );
     };
+
+    const touch = (): void => armIdle();
 
     const dispose = (): void => {
       if (disposed) return;
@@ -196,16 +212,33 @@ export abstract class BaseRuntime implements IAgentRuntime {
     }
   }
 
-  /** Reads a non-streaming body with a size ceiling. */
+  /**
+   * Reads a non-streaming body, enforcing the ceiling *while* reading.
+   *
+   * `await response.text()` buffers everything first, so the cap only
+   * rejected what had already been allocated — which is no protection
+   * at all against the malformed provider the class doc credits it with
+   * stopping. Reading chunk by chunk and aborting at the limit is.
+   */
   private async readCapped(response: Response): Promise<string> {
-    const text = await response.text();
-    if (text.length > env.orchestration.maxResponseBytes) {
-      throw new AppError(
-        `[${this.provider}] response exceeded ${env.orchestration.maxResponseBytes} bytes`,
-        502,
-      );
+    const limit = env.orchestration.maxResponseBytes;
+    if (!response.body) return '';
+
+    const decoder = new TextDecoder();
+    let text = '';
+    let bytes = 0;
+
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      bytes += chunk.byteLength;
+      if (bytes > limit) {
+        throw new AppError(
+          `[${this.provider}] response exceeded ${limit} bytes`,
+          502,
+        );
+      }
+      text += decoder.decode(chunk, { stream: true });
     }
-    return text;
+    return text + decoder.decode();
   }
 
   private asAppError(err: unknown): AppError {

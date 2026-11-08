@@ -34,6 +34,21 @@ import { NotFoundError } from '../../utils/app-error';
 
 type Row = Record<string, unknown>;
 
+/**
+ * Rolls back without masking the error that caused it.
+ *
+ * `ROLLBACK` with no active transaction throws "cannot rollback - no
+ * transaction is active" — which would replace the real failure, for
+ * instance an I/O error SQLite had already rolled back itself.
+ */
+function rollbackQuietly(db: DatabaseSync): void {
+  try {
+    db.exec('ROLLBACK');
+  } catch {
+    // Already rolled back, or never started.
+  }
+}
+
 export class SqliteAgentRepository implements IAgentRepository {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -169,6 +184,10 @@ export class SqliteProjectRepository implements IProjectRepository {
 export class SqliteTeamRepository implements ITeamRepository {
   constructor(private readonly db: DatabaseSync) {}
 
+  private rollbackQuietly(): void {
+    rollbackQuietly(this.db);
+  }
+
   async findById(id: EntityId): Promise<Team | null> {
     const row = this.db.prepare('SELECT * FROM teams WHERE id = ?').get(id) as Row | undefined;
     return row ? this.hydrate(row) : null;
@@ -198,7 +217,7 @@ export class SqliteTeamRepository implements ITeamRepository {
       this.writeMembers(entity);
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw err;
     }
     return entity;
@@ -220,7 +239,7 @@ export class SqliteTeamRepository implements ITeamRepository {
       this.writeMembers(entity);
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw err;
     }
     return entity;
@@ -234,7 +253,7 @@ export class SqliteTeamRepository implements ITeamRepository {
       this.db.exec('COMMIT');
       return Number(result.changes) > 0;
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw err;
     }
   }
@@ -263,7 +282,7 @@ export class SqliteTeamRepository implements ITeamRepository {
 
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw err;
     }
     return team;
@@ -295,6 +314,10 @@ export class SqliteTeamRepository implements ITeamRepository {
 
 export class SqliteRoomRepository implements IRoomRepository {
   constructor(private readonly db: DatabaseSync) {}
+
+  private rollbackQuietly(): void {
+    rollbackQuietly(this.db);
+  }
 
   async findMeta(projectId: EntityId): Promise<RoomMeta | null> {
     const row = this.db
@@ -352,6 +375,11 @@ export class SqliteRoomRepository implements IRoomRepository {
 
   /** Newest `limit` rows, returned oldest-first for transcript use. */
   async findRecentMessages(projectId: EntityId, limit: number): Promise<RoomMessage[]> {
+    // SQLite treats a negative LIMIT as unlimited, so a misconfigured
+    // CONTEXT_WINDOW_MESSAGES turned every turn into a full-transcript
+    // load here while the Map driver returned nothing. Same answer on
+    // both now.
+    if (limit <= 0) return [];
     const rows = this.db
       .prepare(
         `SELECT * FROM (
@@ -369,7 +397,7 @@ export class SqliteRoomRepository implements IRoomRepository {
       this.db.prepare('DELETE FROM room_meta WHERE project_id = ?').run(projectId);
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw err;
     }
   }

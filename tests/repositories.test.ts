@@ -82,7 +82,7 @@ for (const [name, build] of DRIVERS) {
     assert.equal(typeof read.isActive, 'boolean', 'not SQLite\'s integer 0');
   });
 
-  test(`[${name}] the service imposes caller order on a batch lookup`, async () => {
+  test(`[${name}] the service imposes caller order; the repository returns a set`, async () => {
     const container = build();
     usePersistenceForTests(container);
     const ids: string[] = [];
@@ -93,16 +93,38 @@ for (const [name, build] of DRIVERS) {
       })).id);
     }
 
+    // Where the ordering guarantee actually lives. The repository is a
+    // set lookup — SQL's `IN` returns rowid order — so an earlier
+    // version of this test, which only called the re-sorting service,
+    // passed whatever either driver did while its name claimed to cover
+    // the drivers. The guarantee is the service's, so that is what is
+    // asserted, and the interface no longer implies otherwise.
     const found = await agentService.getManyByIds([ids[2], ids[0]]);
     assert.deepEqual(found.map((a) => a.name), ['C', 'A'], 'roster order drives turn-taking');
 
-    // Asserted against the repository too, because the service re-sorts
-    // by the caller's array — so this test used to pass no matter what
-    // the driver returned, while its name claimed to cover the driver.
     const raw = await container.agents.findByIds([ids[2], ids[0]]);
-    assert.equal(raw.length, 2, 'the repository returns the set; order is the service\'s job');
+    assert.deepEqual(
+      raw.map((a) => a.name).sort(),
+      ['A', 'C'],
+      'the set is complete; its order is not part of the contract',
+    );
 
     await assert.rejects(() => agentService.getManyByIds([ids[0], 'missing']), /missing/);
+  });
+
+  test(`[${name}] a negative window returns nothing, not everything`, async () => {
+    const container = build();
+    usePersistenceForTests(container);
+    const project = await projectService.create({ name: 'P', description: '' });
+    for (let i = 0; i < 3; i++) {
+      await projectService.pushRoomMessage(project.id, {
+        senderId: 'human', senderType: 'human', content: `m-${i}`,
+      });
+    }
+    // SQLite reads a negative LIMIT as unlimited, so one mistyped
+    // CONTEXT_WINDOW_MESSAGES turned every turn into a full-transcript
+    // load on the default driver and an empty one on the others.
+    assert.deepEqual(await container.rooms.findRecentMessages(project.id, -1), []);
   });
 
   test(`[${name}] a duplicated agent id is rejected rather than handled differently`, async () => {
@@ -123,17 +145,31 @@ for (const [name, build] of DRIVERS) {
   });
 
   test(`[${name}] updating a row that no longer exists fails rather than creating it`, async () => {
-    usePersistenceForTests(build());
+    const container = build();
+    usePersistenceForTests(container);
     const agent = await agentService.create({
       name: 'Opus', title: 't', backstory: 'bs',
       provider: AgentProvider.ANTHROPIC, modelName: 'm', isActive: true,
     });
     await agentService.delete(agent.id);
 
-    // The Map driver upserted and SQL's UPDATE silently matched nothing
-    // while still returning the entity — a write reported that never
-    // happened.
-    await assert.rejects(() => agentService.update(agent.id, { name: 'Ghost' }));
+    // Asserted against the repository: the service pre-checks with
+    // getById, so going through it proved only that the pre-check works
+    // and passed with both drivers' guards removed.
+    //
+    // The Map driver upserted, creating the row; SQL's UPDATE matched
+    // nothing and still returned the entity — a write reported that
+    // never happened.
+    await assert.rejects(
+      () => container.agents.update(agent.id, { ...agent, name: 'Ghost' }),
+      (err: unknown) => {
+        // The same error type on both, so one condition does not map to
+        // a 404 on one driver and a 500 on the other.
+        assert.equal((err as { statusCode?: number }).statusCode, 404);
+        return true;
+      },
+    );
+    assert.equal(await container.agents.findById(agent.id), null, 'and created nothing');
   });
 
   test(`[${name}] a window of zero returns nothing on every driver`, async () => {
@@ -162,26 +198,39 @@ for (const [name, build] of DRIVERS) {
     assert.equal(await container.rooms.findMeta('never-existed'), null);
   });
 
-  test(`[${name}] a failed team replacement leaves the previous team intact`, async () => {
-    usePersistenceForTests(build());
-    const first = await agentService.create({
+  test(`[${name}] a replacement that fails mid-transaction leaves the previous team intact`, async () => {
+    const container = build();
+    usePersistenceForTests(container);
+    const agent = await agentService.create({
       name: 'Opus', title: 't', backstory: 'bs',
       provider: AgentProvider.ANTHROPIC, modelName: 'm', isActive: true,
     });
     const project = await projectService.create({ name: 'P', description: '' });
-    const original = await projectService.assignTeam(project.id, { agentIds: [first.id] });
+    const original = await projectService.assignTeam(project.id, { agentIds: [agent.id] });
 
-    // Delete-then-create left a window where a failed create destroyed
-    // the old team while the project still pointed at it: getTeam()
-    // returned null, activeAgents was empty, and every dispatch after
-    // that failed with "no active agents" — permanently.
-    await assert.rejects(
-      () => projectService.assignTeam(project.id, { agentIds: [first.id, 'does-not-exist'] }),
+    // Asserted against the repository, not the service.
+    //
+    // The earlier version of this test called assignTeam with an unknown
+    // agent id — which the service rejects *before* replaceForProject is
+    // reached, so the transaction under test was never entered and the
+    // test passed with delete-then-create restored. Reusing an existing
+    // team's primary key makes the insert itself fail, which is the only
+    // way to exercise the rollback.
+    const now = new Date().toISOString();
+    await assert.rejects(() =>
+      container.teams.replaceForProject({
+        id: original.id, // collides with the row that already exists
+        projectId: project.id,
+        name: 'Replacement',
+        agentIds: [agent.id],
+        createdAt: now,
+        updatedAt: now,
+      }),
     );
 
     const team = await projectService.getTeam(project.id);
     assert.equal(team?.id, original.id, 'the project still has its original team');
-    assert.equal(team?.agents.length, 1);
+    assert.equal(team?.agents.length, 1, 'with its roster intact');
   });
 
   test(`[${name}] absent optional fields read back as null, not undefined`, async () => {

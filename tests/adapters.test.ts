@@ -270,8 +270,23 @@ for (const [name, build] of RUNTIMES) {
     }
   });
 
+  test(`[${name}] declares its tool_choice capability honestly`, async () => {
+    const runtime = build();
+    // Ollama's /api/chat has no tool_choice, and claiming otherwise left
+    // its forced-answer round not forced. The orchestrator branches on
+    // this flag, so it has to be true of the adapter.
+    assert.equal(runtime.supportsToolChoice, name !== 'ollama');
+  });
+
   test(`[${name}] 'none' keeps tools declared and forbids them`, async () => {
-    await build().complete({ ...withToolHistory, toolChoice: 'none' });
+    const runtime = build();
+    if (!runtime.supportsToolChoice) {
+      // Nothing to send: the orchestrator drops tools for this provider
+      // instead, which is covered in the orchestrator suite.
+      return;
+    }
+
+    await runtime.complete({ ...withToolHistory, toolChoice: 'none' });
     const sent = lastRequest.get(name) as Record<string, any>;
 
     if (name === 'anthropic') {
@@ -279,7 +294,7 @@ for (const [name, build] of RUNTIMES) {
       assert.deepEqual(sent.tool_choice, { type: 'none' });
     } else if (name === 'openai') {
       assert.equal(sent.tool_choice, 'none');
-    } else if (name === 'google') {
+    } else {
       assert.ok(sent.tools?.length);
       assert.equal(sent.toolConfig?.functionCallingConfig?.mode, 'NONE');
     }
@@ -294,13 +309,22 @@ test('[google] a qualified model name is not slash-encoded into a 404', async ()
   assert.doesNotMatch(url, /models%2F/);
 });
 
-test('[google] a thinking part is not spoken as the agent\'s reply', async () => {
-  const runtime = new GoogleRuntimeClass();
-  const deltas: string[] = [];
-  // Gemini 2.5 marks reasoning parts; streamed as deltas they were
-  // written into the shared transcript as something the agent said.
-  for await (const event of runtime.stream(plain)) {
-    if (event.type === 'delta') deltas.push(event.text);
+test('[google] a thinking part is neither streamed nor spoken', async () => {
+  control.scenario = 'thinking';
+  try {
+    const runtime = new GoogleRuntimeClass();
+
+    // The mock now actually emits a part with thought:true. Without it
+    // this test asserted only that *some* delta arrived, and passed with
+    // the filter deleted from both stream() and complete().
+    const { deltas, result } = await collect(runtime, plain);
+    assert.ok(!deltas.some((d: string) => d.includes('INTERNAL REASONING')),
+      `reasoning leaked into the stream: ${JSON.stringify(deltas)}`);
+    assert.equal(result.content, 'Hello.');
+
+    const completed = await runtime.complete(plain);
+    assert.equal(completed.content, 'Hello.', 'and not through the non-streaming path either');
+  } finally {
+    control.scenario = 'normal';
   }
-  assert.ok(deltas.length > 0);
 });

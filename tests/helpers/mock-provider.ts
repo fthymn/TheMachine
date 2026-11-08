@@ -17,7 +17,14 @@ export const lastRequest = new Map<string, Record<string, unknown>>();
  * provider produces: a stream cut before its terminal event, two tool
  * calls at once, and HTTP errors on either side of the 500 boundary.
  */
-export type Scenario = 'normal' | 'truncated' | 'parallel-tools' | 'http-400' | 'http-500';
+export type Scenario =
+  | 'normal'
+  | 'truncated'
+  | 'parallel-tools'
+  | 'http-400'
+  | 'http-500'
+  /** Gemini 2.5 reasoning parts, which are not the agent's reply. */
+  | 'thinking';
 export const control = { scenario: 'normal' as Scenario };
 
 function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -203,6 +210,16 @@ export function startMockProvider(
     if (url.includes(':generateContent') || url.includes(':streamGenerateContent')) {
       lastRequest.set('google', payload);
       if (url.includes('streamGenerateContent')) {
+        if (control.scenario === 'thinking') {
+          return chunked(
+            res,
+            [
+              'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"INTERNAL REASONING"}]}}]}',
+              'data: {"candidates":[{"content":{"parts":[{"text":"Hello."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":22}}',
+            ],
+            'text/event-stream',
+          );
+        }
         if (truncated) {
           return chunked(
             res,
@@ -232,6 +249,22 @@ export function startMockProvider(
               ],
           'text/event-stream',
         );
+      }
+      if (control.scenario === 'thinking') {
+        return json(res, {
+          usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 22 },
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  { thought: true, text: 'INTERNAL REASONING' },
+                  { text: 'Hello.' },
+                ],
+              },
+            },
+          ],
+        });
       }
       return json(res, {
         usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 22 },

@@ -72,6 +72,7 @@ export class SqliteDriver {
       kind: row.kind as MemoryRecord['kind'],
       text: row.text as string,
       embedding: row.embedding ? (JSON.parse(row.embedding as string) as number[]) : null,
+      embeddingModel: (row.embedding_model as string | null) ?? null,
       metadata: JSON.parse((row.metadata as string) || '{}') as Record<string, unknown>,
       createdAt: row.created_at as string,
     }));
@@ -86,12 +87,23 @@ export class SqliteDriver {
    * dispatch. The bulk path is kept for shutdown only.
    */
   saveMemoryRecord(record: MemoryRecord): void {
+    // Deliberately issues no BEGIN of its own.
+    //
+    // This is the only write reachable from a fire-and-forget path
+    // (MemoryService.store, called from the background summarizer), and
+    // node:sqlite is synchronous, so today nothing can interleave. If
+    // anyone wraps this in a transaction — or adds an `await` inside one
+    // of the transactions elsewhere in this driver — the inner BEGIN
+    // throws uncaught, and the outer catch's ROLLBACK would discard the
+    // *outer* transaction's work (a team replacement, a room deletion)
+    // while its caller believes only this write failed.
     this.memoryUpsert().run(
       record.id,
       record.projectId,
       record.kind,
       record.text,
       record.embedding ? JSON.stringify(record.embedding) : null,
+      record.embeddingModel ?? null,
       JSON.stringify(record.metadata),
       record.createdAt,
     );
@@ -114,24 +126,32 @@ export class SqliteDriver {
           record.kind,
           record.text,
           record.embedding ? JSON.stringify(record.embedding) : null,
+          record.embeddingModel ?? null,
           JSON.stringify(record.metadata),
           record.createdAt,
         );
       }
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back; rethrowing from here would replace the
+        // error that actually mattered.
+      }
       throw err;
     }
   }
 
   private memoryUpsert() {
     return this.db.prepare(
-      `INSERT INTO memory_records (id, project_id, kind, text, embedding, metadata, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO memory_records
+         (id, project_id, kind, text, embedding, embedding_model, metadata, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET
          kind = excluded.kind, text = excluded.text,
-         embedding = excluded.embedding, metadata = excluded.metadata`,
+         embedding = excluded.embedding, embedding_model = excluded.embedding_model,
+         metadata = excluded.metadata`,
     );
   }
 

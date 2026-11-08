@@ -12,6 +12,7 @@ import {
   IRoomRepository,
   ITeamRepository,
 } from '../repository.types';
+import { AppError, NotFoundError } from '../../utils/app-error';
 
 /**
  * The raw dataset the in-memory driver operates on. Kept as a plain
@@ -42,13 +43,7 @@ export function emptyDataset(): MemoryDataset {
 /** Notified after every mutation so a driver can persist the dataset. */
 export type ChangeListener = () => void;
 
-/** Thrown when an update targets a row that no longer exists. */
-export class MissingRowError extends Error {
-  constructor(id: EntityId) {
-    super(`Cannot update a row that does not exist: ${id}`);
-    this.name = 'MissingRowError';
-  }
-}
+
 
 /**
  * Generic Map-backed CRUD. Returns clones on read so callers cannot
@@ -71,6 +66,14 @@ class MemoryRepository<T extends { id: EntityId }> {
   }
 
   async create(entity: T): Promise<T> {
+    // Refuses an existing id, like a SQL INSERT on a primary key.
+    // `set` silently overwrote, so creating with a colliding id
+    // destroyed a row on this driver and raised a constraint violation
+    // on the other — found by a parity test written to exercise a
+    // rollback that the Map driver was never entering.
+    if (this.items.has(entity.id)) {
+      throw new AppError(`Already exists: ${entity.id}`, 409);
+    }
     this.items.set(entity.id, clone(entity));
     this.onChange();
     return clone(entity);
@@ -80,7 +83,9 @@ class MemoryRepository<T extends { id: EntityId }> {
     // Refuses to create. The SQL driver's UPDATE matches no row and
     // changes nothing, so an upsert here made the two drivers disagree
     // about what updating a deleted entity means.
-    if (!this.items.has(id)) return Promise.reject(new MissingRowError(id));
+    // NotFoundError, matching the SQL driver: a plain Error mapped to a
+    // 500 on one driver and a 404 on the other for the same condition.
+    if (!this.items.has(id)) return Promise.reject(new NotFoundError('Entity', id));
     this.items.set(id, clone(entity));
     this.onChange();
     return clone(entity);
@@ -119,6 +124,13 @@ export class MemoryTeamRepository
   }
 
   async replaceForProject(team: Team): Promise<Team> {
+    // Rejected before anything is removed, so a colliding id leaves the
+    // existing team in place — the same outcome as the SQL driver's
+    // transaction rolling back.
+    if (this.items.has(team.id)) {
+      throw new AppError(`Already exists: ${team.id}`, 409);
+    }
+
     // Insert first, then remove the others: a Map write cannot fail
     // halfway, but keeping the order identical to the SQL driver's keeps
     // the two observationally the same.

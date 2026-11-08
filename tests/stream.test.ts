@@ -146,7 +146,7 @@ test('closing the request unsubscribes and clears the heartbeat', async () => {
   assert.equal(res.frames.length, framesAfter);
 });
 
-test('a client that disconnects during setup does not leak a subscription', async () => {
+test('a client already gone when setup finishes is never subscribed', async () => {
   const { projectId } = await freshProject();
   const before = roomEvents.listenerCount(projectId);
 
@@ -157,18 +157,62 @@ test('a client that disconnects during setup does not leak a subscription', asyn
     res as unknown as Response,
   );
 
-  // Fires while the controller is still awaiting the room snapshot —
-  // the window in which cleanup used to be registered too late.
+  // A real socket is destroyed by the time 'close' has fired, so this is
+  // the guard that covers the common case.
   req.emit('close');
   req.destroyed = true;
   res.destroyed = true;
   await done;
 
-  assert.equal(
-    roomEvents.listenerCount(projectId),
-    before,
-    'an aborted connection must leave no listener behind',
+  assert.equal(roomEvents.listenerCount(projectId), before);
+  assert.equal(res.statusCode, 0, 'the response was never committed');
+});
+
+test('a close that fires after subscription still cleans up', async () => {
+  // The ordering claim itself, which the test above cannot make: this
+  // one lets setup complete (so a listener and a heartbeat really
+  // exist) and only then disconnects. With the handlers registered
+  // after the snapshot await — the original bug — a close arriving in
+  // that window left both behind for the life of the process.
+  const { projectId } = await freshProject();
+  const before = roomEvents.listenerCount(projectId);
+
+  const req = new FakeReq({ id: projectId });
+  const res = new FakeRes();
+  await streamController.stream(req as unknown as Request, res as unknown as Response);
+
+  assert.equal(roomEvents.listenerCount(projectId), before + 1, 'setup completed');
+  assert.ok(res.frames.length > 0, 'and the snapshot was written');
+
+  req.emit('close');
+  assert.equal(roomEvents.listenerCount(projectId), before, 'the listener was released');
+
+  // The heartbeat is gone too: a leaked interval kept writing to a dead
+  // socket every 15 seconds, silently, because writes to a destroyed
+  // response are dropped without an error.
+  const framesAfter = res.frames.length;
+  roomEvents.publish({ type: 'dispatch.finished', projectId });
+  assert.equal(res.frames.length, framesAfter);
+});
+
+test('a backed-up socket accumulates only one drain listener', async () => {
+  const { projectId } = await freshProject();
+  const { req, res, done } = open(projectId);
+  await done;
+
+  res.writeReady = false;
+  for (let i = 0; i < 40; i++) {
+    roomEvents.publish({ type: 'dispatch.finished', projectId });
+  }
+
+  // One handler per stalled write meant Node's own leak warning fired
+  // past ten, and cleanup removed none of them.
+  assert.ok(
+    res.listenerCount('drain') <= 1,
+    `drain listeners: ${res.listenerCount('drain')}`,
   );
+
+  req.emit('close');
 });
 
 test('a stalled consumer loses deltas but keeps messages', async () => {

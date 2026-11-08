@@ -99,6 +99,17 @@ const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS idx_memory_project ON memory_records (project_id)`,
     ],
   },
+  {
+    version: 2,
+    statements: [
+      /* The model that produced an embedding. Written by MemoryService
+         from the start, but there was no column to put it in — so the
+         field survived on the JSON driver and vanished on this one,
+         which is also what made the dimension-mismatch warning unable
+         to say which model a record came from. */
+      `ALTER TABLE memory_records ADD COLUMN embedding_model TEXT`,
+    ],
+  },
 ];
 
 export function migrate(db: DatabaseSync): number {

@@ -97,8 +97,11 @@ export class OpenAIRuntime extends BaseRuntime {
       this.headers(),
     )) {
       // sseData() returns null for the [DONE] sentinel, so it is checked
-      // before the payload is unwrapped.
-      if (line === 'data: [DONE]') {
+      // before the payload is unwrapped. The space after `data:` is
+      // optional in SSE, and OpenAI-compatible proxies reachable through
+      // OPENAI_BASE_URL do omit it — matching the exact string left
+      // those streams relying on finish_reason alone.
+      if (/^data:\s*\[DONE\]$/.test(line)) {
         completed = true;
         continue;
       }

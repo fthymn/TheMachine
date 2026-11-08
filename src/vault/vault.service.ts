@@ -1,4 +1,5 @@
 import { promises as fs } from 'fs';
+import { randomUUID } from 'crypto';
 import path from 'path';
 import { env } from '../config/env';
 import { AppError } from '../utils/app-error';
@@ -106,11 +107,8 @@ export class VaultService {
   async write(relativePath: string, content: string): Promise<void> {
     const target = await this.resolveForWrite(relativePath);
     await fs.mkdir(path.dirname(target), { recursive: true });
-    // `flag: 'w'` with O_NOFOLLOW semantics is not portable, so the
-    // symlink check happens in resolveForWrite and is re-checked here
-    // against the final component immediately before writing.
     await this.assertNotSymlink(target, relativePath);
-    await fs.writeFile(target, content, 'utf-8');
+    await this.writeAtomic(target, content);
   }
 
   /** Appends, creating the file when absent — the common "log a decision" case. */
@@ -118,7 +116,38 @@ export class VaultService {
     const target = await this.resolveForWrite(relativePath);
     await fs.mkdir(path.dirname(target), { recursive: true });
     await this.assertNotSymlink(target, relativePath);
-    await fs.appendFile(target, content.endsWith('\n') ? content : `${content}\n`, 'utf-8');
+
+    // Read-modify-write rather than appendFile, so this goes through the
+    // same rename that closes the symlink window below. Note-sized files
+    // only, and already bounded by maxFileBytes.
+    const existing = await fs.readFile(target, 'utf-8').catch(() => '');
+    const addition = content.endsWith('\n') ? content : `${content}\n`;
+    await this.writeAtomic(target, existing + addition);
+  }
+
+  /**
+   * Writes via a fresh temp file and a rename.
+   *
+   * This is what actually closes the check-then-use window a penetration
+   * test identified: between `assertNotSymlink` and a plain `writeFile`,
+   * the target could be replaced with a symlink, and there is no
+   * portable O_NOFOLLOW to prevent the write following it. `rename`
+   * replaces the destination *entry* rather than writing through it, so
+   * a symlink planted in that window is overwritten rather than
+   * followed. It also means a reader never sees a half-written note.
+   *
+   * The temp name is unique per write, so two concurrent writes to the
+   * same note cannot splice each other's bytes.
+   */
+  private async writeAtomic(target: string, content: string): Promise<void> {
+    const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(temp, content, { encoding: 'utf-8', flag: 'wx' });
+      await fs.rename(temp, target);
+    } catch (err) {
+      await fs.rm(temp, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
 
   /** Lists note paths under an optional subfolder, relative to the vault root. */

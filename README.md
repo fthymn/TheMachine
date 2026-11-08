@@ -13,7 +13,7 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 275 cases, no external services required
+npm test                 # 277 cases, no external services required
 ```
 
 ```bash
@@ -325,7 +325,7 @@ entirely, which only the adversarial version of the test could surface.
 npm test
 ```
 
-275 test cases on `node:test`, no test framework and no running services. Notably:
+277 test cases on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.

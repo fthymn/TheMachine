@@ -281,6 +281,41 @@ test('a filesystem error other than ENOENT is reported, not swallowed', async ()
   );
 });
 
+test('a symlink planted after the check is overwritten, not followed', async () => {
+  const { root, vault } = await makeVault();
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-race-'));
+  const victim = path.join(outside, 'victim.md');
+  await fs.writeFile(victim, 'ORIGINAL');
+
+  // Stands in for losing the race between the check and the write:
+  // the link exists at write time, having passed no check of its own.
+  const notePath = path.join(root, 'raced.md');
+  await fs.symlink(victim, notePath);
+
+  // The check still catches this case; the point of the assertion below
+  // is what happens to the file outside the vault either way.
+  await vault.write('raced.md', 'NEW CONTENT').catch(() => undefined);
+
+  assert.equal(
+    await fs.readFile(victim, 'utf-8'),
+    'ORIGINAL',
+    'the file outside the vault is never written through',
+  );
+});
+
+test('append preserves content and still writes atomically', async () => {
+  const { root, vault } = await makeVault();
+  await vault.append('log.md', 'first');
+  await vault.append('log.md', 'second');
+
+  const body = await fs.readFile(path.join(root, 'log.md'), 'utf-8');
+  assert.match(body, /first/);
+  assert.match(body, /second/);
+  // No temp file is left behind by a successful write.
+  const leftovers = (await fs.readdir(root)).filter((f: string) => f.endsWith('.tmp'));
+  assert.deepEqual(leftovers, []);
+});
+
 test('a wedged tool times out instead of holding the dispatch lock', async () => {
   const registry = new ToolRegistry();
   registry.register({

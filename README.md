@@ -13,7 +13,7 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 293 cases, no external services required
+npm test                 # 295 cases, no external services required
 ```
 
 ```bash
@@ -335,7 +335,10 @@ respects, and the worst of it was mine:
   away `O_APPEND`'s atomicity without replacing it.
 - **The floor-clearing `finally` re-created the bug the whole remediation targeted.** It
   awaited a storage write before releasing the dispatch lock, so a stalled write bricked a
-  room exactly the way a stalled socket used to.
+  room exactly the way a stalled socket used to. Verifying the fix showed it was half a fix:
+  the same write was still awaited *inside* the dispatch, so `finally` — and the lock release
+  it now performs first — was never reached at all. Presence is now released eventually and
+  the lock immediately, which is the right way round.
 - **Seven regression tests could not fail.** Each was verified by reverting its fix and
   re-running. Two asserted through a service that rejects the input before the repository
   code under test is reached; one asserted against a mock that never produced the condition;
@@ -351,7 +354,7 @@ Both reviews are in the git log with the reasoning for each fix.
 npm test
 ```
 
-293 test cases on `node:test`, no test framework and no running services. Notably:
+295 test cases on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.

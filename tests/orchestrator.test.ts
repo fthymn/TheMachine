@@ -278,14 +278,57 @@ test('a dispatch publishes turn, tool and message events in order', async () => 
   );
 });
 
-test('the floor is released after a dispatch but lastSpeakerId persists', async () => {
+test('lastSpeakerId is durable before the dispatch returns', async () => {
   resetRegistries();
   runtimeRegistry.register(new ScriptedRuntime(AgentProvider.ANTHROPIC));
   const { projectId, agents } = await freshProject();
 
-  await orchestratorService.dispatch(projectId, { content: 'merhaba' });
-  const room = await projectService.getRoom(projectId, 1);
+  await orchestratorService.dispatch(projectId, { content: 'hello' });
 
+  // Awaited when the floor is granted, because the next dispatch's
+  // rotation reads it — not awaiting it put the round-robin guarantee
+  // into a race, and that guarantee took two attempts to get right.
+  const room = await projectService.getRoom(projectId, 0);
+  assert.equal(room.lastSpeakerId, agents[0].id);
+});
+
+test('the floor is released eventually, not synchronously', async () => {
+  resetRegistries();
+  runtimeRegistry.register(new ScriptedRuntime(AgentProvider.ANTHROPIC));
+  const { projectId, agents } = await freshProject();
+
+  await orchestratorService.dispatch(projectId, { content: 'hello' });
+
+  // The release is deliberately not awaited: awaiting a storage write
+  // before releasing the dispatch lock let one wedged write return 409
+  // for that room forever. The cost is that presence is eventual, so a
+  // client reading in this instant may still see the last speaker.
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const room = await projectService.getRoom(projectId, 0);
   assert.equal(room.activeSpeakerId, null, 'floor released');
-  assert.equal(room.lastSpeakerId, agents[0].id, 'rotation state survives');
+  assert.equal(room.lastSpeakerId, agents[0].id, 'rotation state survives the release');
+});
+
+test('a wedged floor release cannot lock a room out', async () => {
+  resetRegistries();
+  runtimeRegistry.register(new ScriptedRuntime(AgentProvider.ANTHROPIC));
+  const { projectId } = await freshProject();
+
+  // A storage write that never settles. Awaiting this before deleting
+  // the lock — and again at the end of runDispatch, which kept `finally`
+  // from running at all — meant the next dispatch returned 409 for good.
+  const real = projectService.setActiveSpeaker.bind(projectService);
+  projectService.setActiveSpeaker = ((id: string, agentId: string | null) =>
+    agentId === null ? new Promise(() => {}) : real(id, agentId)) as typeof real;
+
+  try {
+    await orchestratorService.dispatch(projectId, { content: 'first' });
+    await assert.doesNotReject(
+      () => orchestratorService.dispatch(projectId, { content: 'second' }),
+      'the room is still usable',
+    );
+  } finally {
+    projectService.setActiveSpeaker = real;
+  }
 });

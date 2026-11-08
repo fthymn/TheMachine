@@ -141,6 +141,13 @@ export class OrchestratorService {
       // Best-effort, and deliberately not awaited: a dispatch that threw
       // would otherwise leave activeSpeakerId pinned to whoever was
       // speaking, and no other code path clears it.
+      //
+      // So the release is eventual: a client reading the room in the
+      // moment after a dispatch returns may still see the last speaker
+      // holding the floor, and the room.updated event follows. That is
+      // the right trade for presence state — the alternative was
+      // awaiting a storage write before releasing the dispatch lock,
+      // which let one wedged write return 409 for that room forever.
       void projectService
         .setActiveSpeaker(projectId, null)
         .then((meta) => roomEvents.publish({ type: 'room.updated', projectId, meta }))
@@ -218,8 +225,12 @@ export class OrchestratorService {
       });
     }
 
-    const meta = await projectService.setActiveSpeaker(projectId, null);
-    roomEvents.publish({ type: 'room.updated', projectId, meta });
+    // The floor is released in dispatch's `finally`, not here. Clearing
+    // it at the end of the happy path as well meant this await sat
+    // *inside* runDispatch — so a storage call that never settled kept
+    // `finally` from ever running, and the lock release it now performs
+    // first was unreachable. Verified: the second dispatch hung and the
+    // third returned 409 forever.
 
     // Summarize into long-term memory *after* the answer is ready. The
     // operator should not wait on a note being written for a reply they
@@ -249,7 +260,19 @@ export class OrchestratorService {
     memory: string,
     everyone: Agent[],
   ): Promise<TurnOutcome> {
+    // Awaited, unlike the release in dispatch's `finally`.
+    //
+    // The same call writes the durable lastSpeakerId that rotation reads
+    // at the start of the next dispatch, so not awaiting it put the
+    // round-robin guarantee into a race — and that guarantee took two
+    // attempts to get right. Storage is on the critical path here by
+    // design: every message push in this loop is awaited too, so a
+    // wedged storage layer stalls a dispatch whatever this line does.
+    // What matters, and what a review found broken, is that the lock is
+    // released as soon as runDispatch settles rather than after another
+    // awaited write.
     await projectService.setActiveSpeaker(projectId, agent.id);
+
     roomEvents.publish({
       type: 'turn.started',
       projectId,

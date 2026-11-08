@@ -13,7 +13,7 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 267 cases, no external services required
+npm test                 # 271 cases, no external services required
 ```
 
 ```bash
@@ -129,7 +129,9 @@ named. `round_robin` gives the floor to the next agent after the last one who he
 
 ## Configuration
 
-Everything has a default except provider credentials. See `.env.example`.
+`API_TOKEN` is required — the server will not start without it. Everything else has a
+default except provider credentials and `VAULT_BASE_DIR`. `.env.example` documents every
+variable the code reads, and a test enforces that, so it cannot fall behind the source.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
@@ -140,6 +142,7 @@ Everything has a default except provider credentials. See `.env.example`.
 | `CONTEXT_WINDOW_MESSAGES` | `20` | Transcript depth fed to each agent |
 | `MCP_CONFIG_PATH` | `./mcp.config.json` | MCP servers (see `mcp.config.example.json`) |
 | `MEMORY_ENABLED` | `true` | Long-term recall; degrades silently when off |
+| `VAULT_BASE_DIR` | — | Required for vault tools; project vault paths are confined to it |
 | `LIVEKIT_*` | — | Audio; endpoints report `configured: false` until set |
 
 ## Design Decisions
@@ -307,7 +310,7 @@ does not implement is harder to catch than a bug, and more expensive to trust.
 npm test
 ```
 
-267 test cases on `node:test`, no test framework and no running services. Notably:
+271 test cases on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.

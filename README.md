@@ -13,7 +13,7 @@ project's notes, remember decisions across sessions, and can be joined over live
 cp .env.example .env     # add provider keys; everything else has defaults
 npm install
 npm run dev              # http://localhost:3000
-npm test                 # 271 cases, no external services required
+npm test                 # 275 cases, no external services required
 ```
 
 ```bash
@@ -309,13 +309,23 @@ Several claims in this file were also false of the code beneath them, and are no
 implemented or deleted. That category is worth naming: a comment asserting a reason the code
 does not implement is harder to catch than a bug, and more expensive to trust.
 
+The patches were then handed to a penetration tester who tried to defeat them with executed
+code rather than by reading them. All six held against the threat model they target — an
+agent supplying hostile path, id or token strings over the API — and the residual findings
+are fixed too, the sharpest being that the vault's confinement boundary was validated once
+at construction and never again. That matters more than it first appears: Obsidian vaults
+live on synced storage, so a directory changing underneath the process is the normal case,
+not an exotic one. Writing the regression test for it then exposed a gap the fix had missed
+— `list()` and `search()` used the vault root directly and skipped the boundary check
+entirely, which only the adversarial version of the test could surface.
+
 ## Testing
 
 ```bash
 npm test
 ```
 
-271 test cases on `node:test`, no test framework and no running services. Notably:
+275 test cases on `node:test`, no test framework and no running services. Notably:
 
 - **Adapters** are verified against a fake provider speaking all four real wire formats,
   including an SSE line split across TCP chunks and tool names arriving in fragments.

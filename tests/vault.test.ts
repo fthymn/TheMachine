@@ -218,6 +218,69 @@ test('a non-regular file is refused rather than read', async () => {
   await assert.rejects(() => vault.read('folder.md'), /Not a regular file|not found/);
 });
 
+test('a vault root swapped for a symlink after validation is caught', async () => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-base-'));
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-out-'));
+  await fs.writeFile(path.join(outside, 'secret.md'), 'TOP SECRET');
+
+  const root = path.join(base, 'notes');
+  await fs.mkdir(root);
+  await fs.writeFile(path.join(root, 'ok.md'), 'inside');
+
+  const vault = new VaultService(root, base);
+  assert.match(await vault.read('ok.md'), /inside/);
+
+  // Obsidian vaults live on synced storage, so another process moving
+  // the directory is the normal case. The service caches, so the one
+  // confinement check at construction is not enough on its own.
+  await fs.rm(root, { recursive: true });
+  await fs.symlink(outside, root);
+
+  // Every entry point, not only read: list() and search() used the root
+  // directly and so skipped the boundary check entirely.
+  await assert.rejects(() => vault.read('secret.md'), /no longer inside VAULT_BASE_DIR/);
+  await assert.rejects(() => vault.list(), /no longer inside VAULT_BASE_DIR/);
+  await assert.rejects(() => vault.search('SECRET'), /no longer inside VAULT_BASE_DIR/);
+  await assert.rejects(
+    () => vault.write('planted.md', 'x'),
+    /no longer inside VAULT_BASE_DIR/,
+  );
+});
+
+test('writing through a hard link is refused', async () => {
+  const { root, registry } = await makeVault();
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-hard-'));
+  const target = path.join(outside, 'target.md');
+  await fs.writeFile(target, 'ORIGINAL');
+  // lstat cannot tell a hard link from the file itself, so the only
+  // signal is the link count.
+  await fs.link(target, path.join(root, 'hard.md'));
+
+  const result = await registry.execute(
+    { id: '1', name: 'vault_write', arguments: { path: 'hard.md', content: 'PWNED' } },
+    ctx,
+  );
+  assert.equal(result.isError, true);
+  assert.match(result.content, /hard link/);
+  assert.equal(await fs.readFile(target, 'utf-8'), 'ORIGINAL');
+});
+
+test('a filesystem error other than ENOENT is reported, not swallowed', async () => {
+  const { root, vault } = await makeVault();
+  // A regular file where a directory is expected: lstat gives ENOTDIR,
+  // which the earlier catch-all discarded as "the file does not exist".
+  await fs.writeFile(path.join(root, 'file.md'), 'x');
+
+  await assert.rejects(
+    () => vault.write('file.md/child.md', 'content'),
+    (err: unknown) => {
+      const status = (err as { statusCode?: number }).statusCode;
+      assert.ok(status === 400 || status === 403, `got ${status}: ${(err as Error).message}`);
+      return true;
+    },
+  );
+});
+
 test('a wedged tool times out instead of holding the dispatch lock', async () => {
   const registry = new ToolRegistry();
   registry.register({

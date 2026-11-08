@@ -43,6 +43,9 @@ import { AppError } from '../utils/app-error';
 /** Paths reachable without a token. Health is for infrastructure probes. */
 const PUBLIC_PATHS = new Set(['/api/health']);
 
+/** The one route that may carry the token in its query string. */
+const STREAM_ROUTE = /^\/api\/projects\/[^/]+\/room\/stream$/;
+
 /** Minimum length for a secret to be worth calling one. */
 const MIN_TOKEN_LENGTH = 16;
 
@@ -116,7 +119,11 @@ function extractToken(req: Request): string | null {
     if (value) return value;
   }
 
-  if (req.path.endsWith('/room/stream')) {
+  // Matched against the route's actual shape rather than by suffix:
+  // endsWith('/room/stream') also accepted a query token on any path
+  // ending that way, which is broader than the single route this
+  // weakening is documented to cover.
+  if (STREAM_ROUTE.test(req.path)) {
     const query = req.query?.access_token;
     if (typeof query === 'string' && query) return query;
   }

@@ -80,6 +80,21 @@ test('the query parameter is confined to the SSE route', () => {
   assert.equal(result.status, 401, 'query tokens land in logs; they stay on the one route that needs them');
 });
 
+test('the query token is confined to the route shape, not a path suffix', () => {
+  // endsWith('/room/stream') also accepted a token on any path ending
+  // that way, which is broader than the one route this weakening covers.
+  const result = attempt(
+    req({ path: '/anything/room/stream', query: { access_token: TOKEN } }),
+  )!;
+  assert.equal(result.status, 401);
+
+  assert.equal(
+    attempt(req({ path: '/api/projects/abc-123/room/stream', query: { access_token: TOKEN } })),
+    null,
+    'the real route still works',
+  );
+});
+
 test('a wrong query token on the SSE route is still rejected', () => {
   const result = attempt(
     req({ path: '/api/projects/abc/room/stream', query: { access_token: 'nope' } }),

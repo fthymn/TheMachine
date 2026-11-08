@@ -155,8 +155,12 @@ export class SpeechService {
   }
 
   private async readCache(id: string, format: AudioFormat): Promise<Buffer | null> {
+    // cachePath validates the id and throws a 400 for a malformed one.
+    // Catching that alongside a cache miss reported "not found" for what
+    // is actually a bad request — no bypass, but the wrong status.
+    const target = this.cachePath(id, format);
     try {
-      return await fs.readFile(this.cachePath(id, format));
+      return await fs.readFile(target);
     } catch {
       return null;
     }

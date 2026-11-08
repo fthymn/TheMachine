@@ -52,7 +52,23 @@ export class VaultService {
    */
   private static readonly WRITABLE = new Set(['.md', '.markdown', '.txt']);
 
-  constructor(private readonly root: string) {}
+  /**
+   * @param root    the vault directory, already confined once by VaultProvider
+   * @param baseDir VAULT_BASE_DIR, re-checked on every operation
+   *
+   * Both boundaries are re-derived per call rather than trusted from
+   * construction. A penetration test found why that matters: the
+   * provider caches a VaultService per project, so `confine()` ran once
+   * — and replacing the validated vault directory with a symlink
+   * afterwards escaped, because this class only ever re-resolved its own
+   * root. Obsidian vaults live on synced storage (Obsidian Sync,
+   * iCloud, Dropbox) where another process manipulating the directory is
+   * the normal case, not an exotic one.
+   */
+  constructor(
+    private readonly root: string,
+    private readonly baseDir: string | null = null,
+  ) {}
 
   get rootPath(): string {
     return this.root;
@@ -107,10 +123,23 @@ export class VaultService {
 
   /** Lists note paths under an optional subfolder, relative to the vault root. */
   async list(subfolder = ''): Promise<string[]> {
-    const start = subfolder ? await this.resolveExisting(subfolder) : this.root;
+    // The no-subfolder path used `this.root` directly and so never ran
+    // the boundary check at all — which an adversarial test caught after
+    // the read path was already fixed. Validating the root explicitly
+    // means every entry point goes through the same gate.
+    const start = subfolder ? await this.resolveExisting(subfolder) : await this.resolveRoot();
     const found: string[] = [];
     await this.walk(start, found, 0);
-    return found.map((abs) => path.relative(this.root, abs)).sort();
+    return found.map((abs) => path.relative(start, abs)).sort();
+  }
+
+  /** Resolves and re-validates the vault root itself. */
+  private async resolveRoot(): Promise<string> {
+    const real = await fs.realpath(this.root).catch(() => {
+      throw new AppError(`Vault directory not found: ${this.root}`, 404);
+    });
+    await this.assertInside(real, '.');
+    return real;
   }
 
   /**
@@ -125,8 +154,9 @@ export class VaultService {
 
     const limit = clamp(maxHits, 1, env.vault.maxHits);
     const needle = query.toLowerCase();
+    const root = await this.resolveRoot();
     const files: string[] = [];
-    await this.walk(this.root, files, 0);
+    await this.walk(root, files, 0);
 
     const hits: VaultSearchHit[] = [];
     for (const file of files) {
@@ -140,7 +170,7 @@ export class VaultService {
       for (let i = 0; i < lines.length && hits.length < limit; i++) {
         if (lines[i].toLowerCase().includes(needle)) {
           hits.push({
-            file: path.relative(this.root, file),
+            file: path.relative(root, file),
             line: i + 1,
             text: lines[i].trim().slice(0, 200),
           });
@@ -206,20 +236,35 @@ export class VaultService {
    * report the target and tell us nothing about the link.
    */
   private async assertNotSymlink(target: string, original: string): Promise<void> {
+    let stat;
     try {
-      const stat = await fs.lstat(target);
-      if (stat.isSymbolicLink()) {
-        throw new AppError(
-          `Refusing to write through a symbolic link: ${original}`,
-          403,
-        );
-      }
-      if (!stat.isFile()) {
-        throw new AppError(`Not a regular file: ${original}`, 400);
-      }
+      stat = await fs.lstat(target);
     } catch (err) {
-      if (err instanceof AppError) throw err;
-      // ENOENT: the file does not exist yet, which is the normal case.
+      // ENOENT is the normal case: the note does not exist yet. Anything
+      // else — ENOTDIR, EACCES, ELOOP — means the path is not what it
+      // appears to be, and swallowing it would turn a filesystem oddity
+      // into an unchecked write.
+      if ((err as { code?: string }).code === 'ENOENT') return;
+      throw new AppError(
+        `Cannot inspect ${original}: ${(err as { code?: string }).code ?? 'unknown error'}`,
+        400,
+      );
+    }
+
+    if (stat.isSymbolicLink()) {
+      throw new AppError(`Refusing to write through a symbolic link: ${original}`, 403);
+    }
+    if (!stat.isFile()) {
+      throw new AppError(`Not a regular file: ${original}`, 400);
+    }
+    // A hard link is indistinguishable from the file itself to lstat, so
+    // the only signal is the link count. Writing through one modifies an
+    // inode that may live outside the vault.
+    if (stat.nlink > 1) {
+      throw new AppError(
+        `Refusing to write through a hard link (${stat.nlink} links): ${original}`,
+        403,
+      );
     }
   }
 
@@ -247,9 +292,23 @@ export class VaultService {
 
   private async assertInside(target: string, original: string): Promise<void> {
     const realRoot = await fs.realpath(this.root).catch(() => this.root);
-    const relative = path.relative(realRoot, target);
-    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+
+    if (!contains(realRoot, target)) {
       throw new AppError(`Path escapes the vault: ${original}`, 403);
+    }
+
+    // The outer boundary, re-checked rather than assumed. Without this,
+    // a vault root swapped for a symlink after validation moved the
+    // whole vault outside VAULT_BASE_DIR and every check above it still
+    // passed, because they are all relative to the root.
+    if (this.baseDir) {
+      const realBase = await fs.realpath(this.baseDir).catch(() => this.baseDir);
+      if (!contains(realBase, realRoot)) {
+        throw new AppError(
+          `The vault directory is no longer inside VAULT_BASE_DIR: ${this.root}`,
+          403,
+        );
+      }
     }
   }
 
@@ -277,6 +336,12 @@ export class VaultService {
       }
     }
   }
+}
+
+/** True when `child` is `parent` or sits beneath it. */
+function contains(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
 function clamp(value: number, min: number, max: number): number {

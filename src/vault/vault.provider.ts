@@ -57,7 +57,10 @@ class VaultProvider {
     }
 
     const root = await this.confine(project.obsidianVaultPath);
-    const vault = new VaultService(root);
+    // The base directory travels with the vault so the outer boundary is
+    // re-checked on every operation, not only here: this instance is
+    // cached, and the directory it points at can change underneath it.
+    const vault = new VaultService(root, env.vault.baseDir);
     this.cache.set(projectId, vault);
     return vault;
   }

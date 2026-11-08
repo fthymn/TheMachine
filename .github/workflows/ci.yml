@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # node:sqlite, the default storage driver, needs 22.5+.
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      # Typecheck separately from the build, so a type error is reported
+      # as a type error rather than as a missing output file.
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Build
+        run: npx tsc
+
+      - name: Test
+        run: |
+          cp tests/helpers/*.js dist/tests/helpers/
+          TOOL_TIMEOUT_MS=1500 node --test --no-warnings "dist/tests/**/*.test.js"
+
+      # The suite needs no API keys, no database and no network, so a
+      # green CI run is a real signal rather than a smoke test.
+      - name: Confirm no credentials were needed
+        run: |
+          test -z "${ANTHROPIC_API_KEY:-}${OPENAI_API_KEY:-}${GOOGLE_API_KEY:-}${API_TOKEN:-}" \
+            || (echo "The suite must not depend on credentials" && exit 1)
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The image runs the suite during its own build, so this also
+      # proves the shipped artifact is the tested one.
+      - name: Build image
+        run: docker build -t the-machine:ci .

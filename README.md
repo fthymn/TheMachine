@@ -29,6 +29,15 @@ without it rather than serving an open API.
 Requires **Node 22.5+** (for `node:sqlite`). Three runtime dependencies: `express`, `cors`,
 `dotenv`.
 
+```bash
+docker build -t the-machine .      # runs the suite during the build
+docker run -p 3000:3000 -e API_TOKEN=$API_TOKEN the-machine
+```
+
+The image runs the test suite as a build step, so the artifact that ships is the one that
+passed. It carries no default `API_TOKEN`: the server refuses to start without one, which is
+what keeps an unset variable from opening the API.
+
 ## Project Structure
 
 ```

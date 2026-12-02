@@ -1,13 +1,11 @@
 import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
+import { env } from '../config/env';
 import {
   IMcpTransport,
   JsonRpcNotification,
   JsonRpcRequest,
   JsonRpcResponse,
 } from './mcp.types';
-
-/** Ceiling on un-newlined output from an untrusted server. */
-const MAX_CARRY_BYTES = 1024 * 1024;
 
 /**
  * StdioTransport — runs an MCP server as a child process and speaks
@@ -23,7 +21,6 @@ const MAX_CARRY_BYTES = 1024 * 1024;
  */
 export class StdioTransport implements IMcpTransport {
   private child: ChildProcessWithoutNullStreams | null = null;
-  private carry = '';
   private readonly pending = new Map<
     number,
     { resolve: (r: JsonRpcResponse) => void; reject: (e: Error) => void }
@@ -57,8 +54,12 @@ export class StdioTransport implements IMcpTransport {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    child.stdout.setEncoding('utf-8');
-    child.stdout.on('data', (chunk: string) => this.consume(chunk));
+    // No `setEncoding` on stdout: chunks arrive as Buffers so the bound
+    // and the contents are measured in the same unit. A multi-byte
+    // character split across a chunk boundary is reassembled in the tail
+    // buffer before any `toString`, so nothing decodes a partial
+    // character — which is what `setEncoding`'s StringDecoder was for.
+    child.stdout.on('data', (chunk: Buffer) => this.consume(chunk));
 
     // A server's stderr is its log, not its protocol — surface it without
     // letting it corrupt the JSON-RPC stream.
@@ -166,23 +167,101 @@ export class StdioTransport implements IMcpTransport {
     child.stdin.removeAllListeners();
   }
 
-  private consume(chunk: string): void {
-    this.carry += chunk;
+  /**
+   * The retained tail, as bytes rather than a string.
+   *
+   * Three defects live in the obvious version of this method, and a
+   * third-party MCP server chooses every input that triggers them: it
+   * decides how much it writes, whether it ever writes a newline, and how
+   * its output is split into chunks.
+   *
+   *   - `this.carry.length > MAX_CARRY_BYTES` compares UTF-16 code units
+   *     against a byte ceiling, so the real bound is the text's encoding.
+   *   - `this.carry.split('\n')` rescans every byte already held on every
+   *     chunk, so one newline-free payload delivered a byte at a time is
+   *     quadratic — enough to block the event loop for minutes, which
+   *     takes every room, every SSE subscriber, the health probe and this
+   *     transport's own request timeout with it, since that timeout is a
+   *     `setTimeout` that cannot fire while the loop is blocked.
+   *   - Accumulating with `carry += chunk.slice(...)` and never flattening
+   *     builds a V8 rope with one cell per chunk. The bound then holds on
+   *     the TEXT and not on the heap: at one-byte writes the retained
+   *     memory is tens of times the documented ceiling, because the cons
+   *     cells are not counted by anything.
+   *
+   * A Buffer with doubling growth answers all three: the ceiling is in
+   * the same unit as the contents, `indexOf(10)` scans only what has
+   * arrived, and the retained heap is the buffer's capacity.
+   */
+  private tail = Buffer.alloc(0);
+  private tailLength = 0;
 
-    // A server that emits bytes without a newline — or writes binary to
-    // stdout — would otherwise grow one string until the heap is gone.
-    if (this.carry.length > MAX_CARRY_BYTES) {
-      this.carry = '';
-      this.failAll(
-        new Error(`MCP server emitted over ${MAX_CARRY_BYTES} bytes with no newline`),
-      );
-      void this.close();
-      return;
+  private appendToTail(chunk: Buffer): void {
+    const needed = this.tailLength + chunk.length;
+    if (needed > this.tail.length) {
+      let capacity = Math.max(this.tail.length || 1024, 1024);
+      while (capacity < needed) capacity *= 2;
+      const grown = Buffer.alloc(capacity);
+      this.tail.copy(grown, 0, 0, this.tailLength);
+      this.tail = grown;
     }
+    chunk.copy(this.tail, this.tailLength);
+    this.tailLength = needed;
+  }
 
-    const lines = this.carry.split('\n');
-    this.carry = lines.pop() ?? '';
+  private resetTail(): void {
+    this.tail = Buffer.alloc(0);
+    this.tailLength = 0;
+  }
 
+  private consume(chunk: string | Buffer): void {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf-8');
+
+    // Scan only what just arrived, and only forwards.
+    const lines: string[] = [];
+    let from = 0;
+    let newline = bytes.indexOf(10, from);
+    while (newline !== -1) {
+      const line =
+        this.tailLength > 0
+          ? Buffer.concat([this.tail.subarray(0, this.tailLength), bytes.subarray(from, newline)])
+          : bytes.subarray(from, newline);
+      this.resetTail();
+      lines.push(line.toString('utf-8'));
+      from = newline + 1;
+      newline = bytes.indexOf(10, from);
+    }
+    if (from < bytes.length) this.appendToTail(bytes.subarray(from));
+
+    // The complete lines this chunk delivered are dispatched FIRST.
+    //
+    // They are whole messages that arrived under the bound, and refusing
+    // them because of what followed them in the same chunk would make
+    // this transport's behaviour depend on how the server flushed its
+    // stdout — the same byte stream would succeed or fail according to its
+    // framing. The bound is on the retained tail, which is the thing that
+    // can grow without limit.
+    this.dispatch(lines);
+
+    if (this.tailLength > env.mcp.maxLineBytes) {
+      this.resetTail();
+      const fault = new Error(
+        `MCP server emitted over ${env.mcp.maxLineBytes} bytes with no newline`,
+      );
+      this.failAll(fault);
+      void this.close();
+      // KNOWN GAP, not yet closed: this close is silent. `McpManager`
+      // withdraws a server's tools only from its own disconnect path, so
+      // after this fault the server stays advertised as connected with
+      // its tools still registered, and every later call to them answers
+      // "MCP transport not started". Closing that needs a close
+      // announcement on the transport interface and a handler in the
+      // manager, which is a separate change with its own test rather
+      // than a rider on this one.
+    }
+  }
+
+  private dispatch(lines: string[]): void {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;

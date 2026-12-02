@@ -237,6 +237,15 @@ export const env = {
   mcp: {
     /** JSON file using the same `mcpServers` shape other MCP hosts use. */
     configPath: str('MCP_CONFIG_PATH', './mcp.config.json'),
+    /**
+     * Ceiling on un-newlined output from a server's stdout.
+     *
+     * A third-party MCP server decides how much it writes and whether it
+     * ever writes a newline, so this is the heap bound on a hostile or
+     * broken one. A setting rather than a literal, because every other
+     * byte ceiling in this system is one.
+     */
+    maxLineBytes: int('MCP_MAX_LINE_BYTES', 1024 * 1024),
   },
 
   /** Tool execution limits. */

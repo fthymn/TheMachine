@@ -83,6 +83,27 @@ export abstract class BaseRuntime implements IAgentRuntime {
    * The carry buffer is capped: a provider that emits a large payload
    * with no newline, or writes binary, would otherwise grow one string
    * until the heap is exhausted.
+   *
+   * Two things about that cap are easy to get wrong, and both were:
+   *
+   *   - **The unit.** `maxLineBytes` compared against `carry.length` is a
+   *     byte ceiling measured in UTF-16 code units, so the real bound is
+   *     the text's own encoding — roughly 2x looser for Turkish, 3x for
+   *     CJK. The counter below measures UTF-8 bytes on BOTH sides, and it
+   *     is maintained by addition and subtraction rather than re-measured,
+   *     so both sides must take their figure from the same representation.
+   *     Adding raw input bytes while subtracting decoded lengths drifts
+   *     without limit, because one invalid byte decodes to U+FFFD (three
+   *     bytes) and nothing ever resets the count.
+   *   - **The quantity.** Checking "previous tail plus this whole chunk"
+   *     against a per-line ceiling refuses ordinary traffic: the figure
+   *     depends on how the provider chunks its output, which is not a
+   *     property of the data. The per-line ceiling is checked against a
+   *     LINE, and the retained tail is checked separately.
+   *
+   * And the scan is linear: only the newly decoded piece is searched for
+   * newlines. `carry.split('\n')` rescans every byte already held on
+   * every chunk, which is quadratic in the length of one long line.
    */
   protected async *postLines(
     url: string,
@@ -96,28 +117,58 @@ export abstract class BaseRuntime implements IAgentRuntime {
     }
 
     const decoder = new TextDecoder();
+    const ceiling = env.orchestration.maxLineBytes;
     let carry = '';
+    let carryBytes = 0;
+
+    const tooLong = (bytes: number): AppError =>
+      new AppError(
+        `[${this.provider}] stream line exceeded ${ceiling} bytes (${bytes})`,
+        502,
+      );
 
     try {
       for await (const chunk of call.response.body as unknown as AsyncIterable<Uint8Array>) {
         call.touch(); // progress: re-arm the idle timeout
-        carry += decoder.decode(chunk, { stream: true });
+        const decoded = decoder.decode(chunk, { stream: true });
+        carryBytes += Buffer.byteLength(decoded, 'utf-8');
 
-        if (carry.length > env.orchestration.maxLineBytes) {
-          throw new AppError(
-            `[${this.provider}] stream line exceeded ${env.orchestration.maxLineBytes} bytes`,
-            502,
-          );
-        }
+        // Only the newly decoded piece is searched, and only forwards, so
+        // each character is examined once over the whole stream.
+        let from = 0;
+        let newline = decoded.indexOf('\n', from);
+        while (newline !== -1) {
+          // `carry` is non-empty only for the first line of a chunk, so
+          // this concatenation happens at most once per chunk.
+          const line = carry + decoded.slice(from, newline);
+          carry = '';
+          const lineBytes = Buffer.byteLength(line, 'utf-8');
+          carryBytes -= lineBytes + 1; // the line, plus its newline byte
 
-        const lines = carry.split('\n');
-        carry = lines.pop() ?? ''; // last element is an incomplete line
-        for (const line of lines) {
+          // Checked BEFORE the yield: an over-ceiling line that is handed
+          // to the adapter anyway is the defect the cap exists to stop.
+          if (lineBytes > ceiling) throw tooLong(lineBytes);
+
           const trimmed = line.trim();
           if (trimmed) yield trimmed;
+
+          from = newline + 1;
+          newline = decoded.indexOf('\n', from);
         }
+        carry += decoded.slice(from);
+
+        // The retained tail is its own quantity: a line still arriving is
+        // not yet a line, and this is the bound on holding it.
+        if (carryBytes > ceiling) throw tooLong(carryBytes);
       }
-      const tail = carry.trim();
+
+      // The decoder may hold bytes of a character split across the last
+      // chunk boundary; they are part of the tail and count toward it.
+      const flushed = decoder.decode();
+      carryBytes += Buffer.byteLength(flushed, 'utf-8');
+      if (carryBytes > ceiling) throw tooLong(carryBytes);
+
+      const tail = (carry + flushed).trim();
       if (tail) yield tail;
     } catch (err) {
       throw this.asAppError(err);

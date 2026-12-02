@@ -1,4 +1,5 @@
-import { promises as fs } from 'fs';
+import { constants, promises as fs } from 'fs';
+import type { FileHandle } from 'fs/promises';
 import { randomUUID } from 'crypto';
 import path from 'path';
 import { env } from '../config/env';
@@ -91,20 +92,56 @@ export class VaultService {
     this.assertExtension(relativePath, VaultService.READABLE, 'read');
     const target = await this.resolveExisting(relativePath);
 
-    // Reject anything that is not a regular file: a FIFO would block
-    // forever and a device node would read garbage.
-    const stat = await fs.stat(target);
-    if (!stat.isFile()) {
-      throw new AppError(`Not a regular file: ${relativePath}`, 400);
-    }
-    if (stat.size > env.vault.maxFileBytes) {
-      throw new AppError(
-        `${relativePath} is ${stat.size} bytes; the limit is ${env.vault.maxFileBytes}`,
-        413,
-      );
+    // **Validate and use must be the same operation.**
+    //
+    // `resolveExisting` then `fs.stat(target)` then `fs.readFile(target)`
+    // is three resolutions of one name, so the checks protect the name
+    // and not the bytes. The vault's threat model is a synced folder with
+    // another process writing to it, which is a process that can replace
+    // any component of that path between any two of those calls — and
+    // then the confinement check has been run against one file and the
+    // read performed on another. Re-checking either side of the read
+    // narrows the window; it does not close it.
+    //
+    // So the file is opened ONCE, with `O_NOFOLLOW` to refuse a symlink
+    // at the final component, and every subsequent question is asked of
+    // the DESCRIPTOR rather than of the name: `handle.stat()`, not
+    // `fs.stat(target)`.
+    //
+    // `O_NOFOLLOW` covers only the last component; the directories above
+    // it are handled by `resolveExisting`, and the residual race there is
+    // documented at its definition.
+    let handle: FileHandle;
+    try {
+      handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+    } catch (err) {
+      // ELOOP is the kernel refusing a symlink at the final component,
+      // which is a containment refusal and not a missing file.
+      if ((err as { code?: string }).code === 'ELOOP') {
+        throw new AppError(`Refusing to read through a symlink: ${relativePath}`, 400);
+      }
+      throw err;
     }
 
-    return fs.readFile(target, 'utf-8');
+    try {
+      // Reject anything that is not a regular file: a FIFO would block
+      // forever and a device node would read garbage. Asked of the
+      // descriptor, so the answer describes what is about to be read.
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new AppError(`Not a regular file: ${relativePath}`, 400);
+      }
+      if (stat.size > env.vault.maxFileBytes) {
+        throw new AppError(
+          `${relativePath} is ${stat.size} bytes; the limit is ${env.vault.maxFileBytes}`,
+          413,
+        );
+      }
+
+      return await handle.readFile('utf-8');
+    } finally {
+      await handle.close();
+    }
   }
 
   async write(relativePath: string, content: string): Promise<void> {

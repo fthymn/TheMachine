@@ -417,3 +417,64 @@ test('oversized tool output is truncated and says so', async () => {
   assert.ok(result.content.length < 50_000);
   assert.match(result.content, /truncated/, 'a model must know output was cut');
 });
+
+test('a note replaced by a symlink after the check is not read through', async () => {
+  const { root, vault } = await makeVault();
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'swapped-'));
+  await fs.writeFile(path.join(outside, 'target.md'), 'SWAPPED IN FROM OUTSIDE');
+
+  // Validate and use must be the same operation.
+  //
+  // `resolveExisting` confirms a path resolves inside the vault, and the
+  // read then names that path again — so the confinement check ran
+  // against one file and the read against whatever occupies the name a
+  // moment later. The vault's threat model is a synced folder with
+  // another process writing to it, which is precisely a process that can
+  // make that substitution. Re-checking either side of the read narrows
+  // the window; only opening once closes it.
+  //
+  // The swap is performed INSIDE the window, from the last `realpath`
+  // the resolve step makes. An in-process hook is used rather than a
+  // forked flipper because this needs to be deterministic rather than
+  // probabilistic: a flipper racing the event loop reports a clean run on
+  // code that escapes, which is how this class of bug survived several
+  // reviews.
+  const note = path.join(root, 'notes', 'auth.md');
+  const realRealpath = fs.realpath;
+  let swapped = false;
+
+  (fs as { realpath: typeof fs.realpath }).realpath = (async (p: string, ...rest: unknown[]) => {
+    const out = await (realRealpath as (p: string, ...r: unknown[]) => Promise<string>)(
+      p,
+      ...rest,
+    );
+    if (!swapped && String(out) === note) {
+      swapped = true;
+      await fs.rm(note);
+      await fs.symlink(path.join(outside, 'target.md'), note);
+    }
+    return out;
+  }) as typeof fs.realpath;
+
+  let content: string | undefined;
+  let refused: Error | undefined;
+  try {
+    content = await vault.read('notes/auth.md');
+  } catch (err) {
+    refused = err as Error;
+  } finally {
+    (fs as { realpath: typeof fs.realpath }).realpath = realRealpath;
+  }
+
+  assert.ok(swapped, 'the fixture must have performed the swap inside the window');
+  assert.notEqual(
+    content,
+    'SWAPPED IN FROM OUTSIDE',
+    'the read followed a symlink planted after the confinement check',
+  );
+  assert.ok(refused, `the read must be refused, got ${JSON.stringify(content)}`);
+  assert.match(refused.message, /symlink/i);
+
+  await fs.rm(root, { recursive: true, force: true });
+  await fs.rm(outside, { recursive: true, force: true });
+});

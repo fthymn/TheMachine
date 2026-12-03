@@ -126,6 +126,28 @@ export async function deleteProjectMemory(projectId: string): Promise<void> {
   snapshot?.scheduleFlush(dataset);
 }
 
+/**
+ * Whether any long-term memory of this project is still stored.
+ *
+ * `ProjectService.delete` removes the project row first and resumes from
+ * residue, so every store it touches has to be able to answer "do I still
+ * have something?". Without this, one `SQLITE_BUSY` from
+ * `deleteMemoryByProject` left the records in place while the row was
+ * already gone — and then every retry answered 404 and the summarized
+ * conversation stayed in the index, reloaded on every boot. A deleted
+ * project that kept talking, which is the exact sentence that justifies
+ * the delete call itself.
+ *
+ * Both halves are asked, because the live index and the durable table can
+ * disagree: the index is hydrated from the table on boot, so a failure
+ * that cleared one and not the other is precisely the state a retry has
+ * to see.
+ */
+export async function projectMemoryResidue(projectId: string): Promise<boolean> {
+  if ((await vectorStore.listByProject(projectId)).length > 0) return true;
+  return sqlite ? sqlite.countMemoryByProject(projectId) > 0 : false;
+}
+
 /** Flushes pending writes and closes handles. Call on SIGINT/SIGTERM. */
 export async function shutdownPersistence(): Promise<void> {
   if (sqlite) {

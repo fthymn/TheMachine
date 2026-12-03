@@ -114,6 +114,14 @@ export class SqliteDriver {
     this.db.prepare('DELETE FROM memory_records WHERE project_id = ?').run(projectId);
   }
 
+  /** How many records a project still has, for the delete's resume check. */
+  countMemoryByProject(projectId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS n FROM memory_records WHERE project_id = ?')
+      .get(projectId) as { n: number } | undefined;
+    return row?.n ?? 0;
+  }
+
   saveMemory(records: MemoryRecord[]): void {
     const insert = this.memoryUpsert();
 

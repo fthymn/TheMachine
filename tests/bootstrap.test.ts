@@ -282,3 +282,259 @@ test('the environment is left as it was found', () => {
     assert.equal(process.env[key], ORIGINAL_ENV[key], key);
   }
 });
+
+test('a project is gone from the API the moment it is deleted', async () => {
+  const dataDir = await tempDir('tm-del-order-');
+  const quiet = silenceLogs();
+
+  try {
+    const mods = freshModules({
+      API_TOKEN: 'a-sufficiently-long-token',
+      ALLOW_UNAUTHENTICATED: undefined,
+      STORAGE_DRIVER: 'memory',
+      MCP_CONFIG_PATH: path.join(dataDir, 'none.json'),
+      VAULT_BASE_DIR: undefined,
+      MEMORY_ENABLED: 'false',
+      SPEECH_ENABLED: 'false',
+    });
+    await mods.repositories.initPersistence();
+
+    const project = await mods.projects.projectService.create({
+      name: 'Doomed',
+      description: 'deleted once, cleanly',
+    });
+
+    // A clean delete makes the project unavailable whichever order the
+    // steps run in, so that is only the baseline.
+    const clean = await mods.projects.projectService.create({
+      name: 'Clean',
+      description: 'deleted without incident',
+    });
+    await mods.projects.projectService.delete(clean.id);
+    await assert.rejects(
+      () => mods.projects.projectService.getById(clean.id),
+      /not found/i,
+    );
+    // And a second delete is a 404, not a silent success: the resume
+    // branch must not make deletion idempotent for ever.
+    await assert.rejects(() => mods.projects.projectService.delete(clean.id), /not found/i);
+
+    // THE ORDERING CLAIM, which only an interrupted delete can show.
+    //
+    // With the row removed LAST, a failure in any earlier step left a
+    // project the API still served: `getById` succeeded, so it could be
+    // dispatched into and streamed from while its team and room were
+    // already gone. "Deleted but still answering" is the worse of the two
+    // failure modes, and a clean delete cannot distinguish the orders at
+    // all — the first version of this test did exactly that and passed
+    // with the row moved back to last.
+    await mods.projects.projectService.ensureRoom(project.id);
+    const rooms = mods.repositories.repos().rooms;
+    const realDeleteRoom = rooms.deleteRoom.bind(rooms);
+    (rooms as { deleteRoom: typeof rooms.deleteRoom }).deleteRoom = async () => {
+      throw new Error('SQLITE_BUSY: database is locked');
+    };
+
+    try {
+      await assert.rejects(
+        () => mods.projects.projectService.delete(project.id),
+        /SQLITE_BUSY/,
+      );
+      await assert.rejects(
+        () => mods.projects.projectService.getById(project.id),
+        /not found/i,
+        'an interrupted delete must still have taken the project out of the API',
+      );
+    } finally {
+      (rooms as { deleteRoom: typeof rooms.deleteRoom }).deleteRoom = realDeleteRoom;
+    }
+
+    await mods.repositories.shutdownPersistence();
+  } finally {
+    quiet.restore();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('a delete interrupted after the row is removed can still be finished', async () => {
+  const dataDir = await tempDir('tm-del-resume-');
+  const quiet = silenceLogs();
+
+  try {
+    const mods = freshModules({
+      API_TOKEN: 'a-sufficiently-long-token',
+      ALLOW_UNAUTHENTICATED: undefined,
+      STORAGE_DRIVER: 'memory',
+      MCP_CONFIG_PATH: path.join(dataDir, 'none.json'),
+      VAULT_BASE_DIR: undefined,
+      MEMORY_ENABLED: 'false',
+      SPEECH_ENABLED: 'false',
+    });
+    await mods.repositories.initPersistence();
+    // The roster has to exist before a team can be assigned; the memory
+    // driver starts empty.
+    await mods.seed.seedDatabase();
+
+    const agents = await mods.repositories.repos().agents.findAll();
+    assert.ok(agents.length > 0, 'the fixture needs a seeded roster');
+    const project = await mods.projects.projectService.create({
+      name: 'Interrupted',
+      description: 'its delete will fail halfway',
+    });
+    await mods.projects.projectService.assignTeam(project.id, {
+      agentIds: [agents[0].id],
+    });
+    await mods.projects.projectService.ensureRoom(project.id);
+
+    // Reordering ALONE is worse than the bug it fixes, and this is why.
+    //
+    // Once the row is gone, `getById` cannot find the project — so an
+    // interrupted delete could not be retried: every attempt after the
+    // first answered 404 while the team, the room and the memory records
+    // stayed where they were. The resume branch exists for exactly this
+    // state, and it is reached by failing the step after the row removal.
+    const rooms = mods.repositories.repos().rooms;
+    const realDeleteRoom = rooms.deleteRoom.bind(rooms);
+    let failures = 0;
+    (rooms as { deleteRoom: typeof rooms.deleteRoom }).deleteRoom = async (id: string) => {
+      if (failures++ === 0) throw new Error('SQLITE_BUSY: database is locked');
+      return realDeleteRoom(id);
+    };
+
+    await assert.rejects(
+      () => mods.projects.projectService.delete(project.id),
+      /SQLITE_BUSY/,
+      'the first attempt must surface the failure rather than report success',
+    );
+
+    // The row is already gone, which is the whole difficulty.
+    assert.equal(await mods.repositories.repos().projects.findById(project.id), null);
+    // The failing step is the room removal, so the ROOM is the residue
+    // here — the team was already gone when it threw. Which store is
+    // left depends on where the interruption lands, which is exactly why
+    // the resume branch asks all of them rather than one.
+    assert.ok(
+      await mods.repositories.repos().rooms.findMeta(project.id),
+      'the room is the residue a retry has to find',
+    );
+
+    // The retry must FINISH the delete, not answer 404.
+    await assert.doesNotReject(
+      () => mods.projects.projectService.delete(project.id),
+      'a delete interrupted after the row removal must be finishable',
+    );
+    assert.equal(
+      await mods.repositories.repos().rooms.findMeta(project.id),
+      null,
+      'the retry must actually remove the leftovers',
+    );
+    assert.equal(await mods.repositories.repos().teams.findByProjectId(project.id), null);
+
+    // And once there is genuinely nothing left, it is a 404 again.
+    await assert.rejects(
+      () => mods.projects.projectService.delete(project.id),
+      /not found/i,
+    );
+
+    await mods.repositories.shutdownPersistence();
+  } finally {
+    quiet.restore();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('memory records left behind are enough to resume a delete', async () => {
+  const dataDir = await tempDir('tm-del-memory-');
+  const quiet = silenceLogs();
+
+  try {
+    const mods = freshModules({
+      API_TOKEN: 'a-sufficiently-long-token',
+      ALLOW_UNAUTHENTICATED: undefined,
+      STORAGE_DRIVER: 'memory',
+      MCP_CONFIG_PATH: path.join(dataDir, 'none.json'),
+      VAULT_BASE_DIR: undefined,
+      MEMORY_ENABLED: 'false',
+      SPEECH_ENABLED: 'false',
+    });
+    await mods.repositories.initPersistence();
+
+    const project = await mods.projects.projectService.create({
+      name: 'Remembered',
+      description: 'its memory outlives its row',
+    });
+
+    // The case the resume branch's memory probe exists for, and the one
+    // the other resume test cannot reach.
+    //
+    // That test interrupts the ROOM removal, so the room is the residue
+    // and the memory probe never decides anything — measured, a probe
+    // hardwired to `false` left the whole suite green, which is the same
+    // gap round 21 of the original history found in the shipped code.
+    // Here the memory removal itself is the step that fails, so by then
+    // the row, the team and the room are all gone and the records are the
+    // ONLY evidence that a delete was ever started.
+    const { vectorStore } = require('../src/memory/memory.store') as {
+      vectorStore: {
+        upsert: (r: Record<string, unknown>) => Promise<unknown>;
+        listByProject: (id: string) => Promise<unknown[]>;
+      };
+    };
+    await vectorStore.upsert({
+      id: 'mem-1',
+      projectId: project.id,
+      kind: 'summary',
+      content: 'the team agreed to ship on Friday',
+      embedding: [0.1, 0.2, 0.3],
+      recordedBy: 'summarizer',
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal((await vectorStore.listByProject(project.id)).length, 1);
+
+    const repositories = mods.repositories as { deleteProjectMemory: unknown };
+    const realDelete = repositories.deleteProjectMemory;
+    let attempts = 0;
+    // The module's own export is replaced, which is what the service
+    // calls — a re-required copy would be a different function and the
+    // test would pass while nothing was wired.
+    (repositories as { deleteProjectMemory: unknown }).deleteProjectMemory = async (
+      id: string,
+    ) => {
+      if (attempts++ === 0) throw new Error('SQLITE_BUSY: database is locked');
+      return (realDelete as (i: string) => Promise<void>)(id);
+    };
+
+    try {
+      await assert.rejects(
+        () => mods.projects.projectService.delete(project.id),
+        /SQLITE_BUSY/,
+      );
+    } finally {
+      (repositories as { deleteProjectMemory: unknown }).deleteProjectMemory = realDelete;
+    }
+
+    // Row, team and room are gone; only the records remain.
+    assert.equal(await mods.repositories.repos().projects.findById(project.id), null);
+    assert.equal(await mods.repositories.repos().rooms.findMeta(project.id), null);
+    assert.equal(
+      (await vectorStore.listByProject(project.id)).length,
+      1,
+      'the fixture must leave the records as the only residue',
+    );
+
+    await assert.doesNotReject(
+      () => mods.projects.projectService.delete(project.id),
+      'memory records alone must be enough to resume the delete',
+    );
+    assert.equal(
+      (await vectorStore.listByProject(project.id)).length,
+      0,
+      'the retry must actually remove the records',
+    );
+
+    await mods.repositories.shutdownPersistence();
+  } finally {
+    quiet.restore();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

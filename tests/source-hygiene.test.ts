@@ -83,3 +83,54 @@ test('the separator ban is checked against files that actually exist', () => {
     assert.notEqual(`a${char}b`.indexOf(char), -1, `the detector cannot see ${name}`);
   }
 });
+
+test('every store the project delete touches has a probe in its resume branch', () => {
+  // The silent failure this prevents.
+  //
+  // `ProjectService.delete` removes the project row first, so an
+  // interrupted delete is only finishable if each store it touched can
+  // report residue. Round 21 of the original history found the memory
+  // store had no probe while the rule requiring one was already written
+  // down — added in the same edit that applied it to the other store.
+  // Nothing fails when a store is missed: the new store simply never
+  // gets cleaned up on a retry, and no test and no log mentions it.
+  //
+  // Structural on purpose, and narrow on purpose: it checks that every
+  // `deleteX`-shaped call in the delete body has a matching residue
+  // probe named in the same function. It cannot know whether a probe is
+  // CORRECT — the behavioural tests in bootstrap.test.ts do that — only
+  // that one exists.
+  const source = readFileSync(path.join(ROOT, 'src', 'services', 'project.service.ts'), 'utf-8');
+  const body = source.slice(source.indexOf('async delete('), source.indexOf('async assignTeam('));
+  assert.ok(body.length > 200, 'the delete body was not located');
+
+  // What the delete removes, and the probe that must answer for it.
+  const stores: Array<[string, string]> = [
+    ['repos().teams.delete', 'teams.findByProjectId'],
+    ['repos().rooms.deleteRoom', 'rooms.findMeta'],
+    ['deleteProjectMemory', 'projectMemoryResidue'],
+  ];
+
+  for (const [removal, probe] of stores) {
+    assert.ok(body.includes(removal), `the delete no longer calls ${removal}`);
+    assert.ok(
+      body.includes(probe),
+      `${removal} has no residue probe in the resume branch (expected ${probe})`,
+    );
+  }
+
+  // And the backstop that catches a store added without being listed
+  // here: anything that looks like a per-project removal must appear in
+  // the table above, so adding one to the delete fails this test until
+  // its probe is named.
+  const removals = [...body.matchAll(/\b(deleteProject[A-Za-z]+|delete(?:Room)?)\(/g)].map(
+    (m) => m[1],
+  );
+  const known = new Set(['delete', 'deleteRoom', 'deleteProjectMemory']);
+  const unknown = [...new Set(removals)].filter((name) => !known.has(name));
+  assert.deepEqual(
+    unknown,
+    [],
+    `a new per-project removal needs a residue probe and an entry above: ${unknown.join(', ')}`,
+  );
+});

@@ -106,6 +106,13 @@ resolve even through the proxy, while GitHub works. So:
 - **No `package-lock.json` is committed**, same reason. Docker and CI prefer `npm ci` and fall
   back with a warning.
 
+## The handoff channel
+
+An agent with registry access and the ability to run this system reports to `error.md`; the
+agent that cannot run it reads that file, fixes the cause and pushes. `docs/HANDOFF.md` has the
+protocol, the stages to attempt in order, and the report format. That loop exists to attack the
+one thing this project has never had: evidence that it runs.
+
 ## Next three things, in order
 
 1. **On a machine with registry access:** `npm install`, commit the lockfile, add

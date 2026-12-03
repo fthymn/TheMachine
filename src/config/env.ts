@@ -246,6 +246,26 @@ export const env = {
      * byte ceiling in this system is one.
      */
     maxLineBytes: int('MCP_MAX_LINE_BYTES', 1024 * 1024),
+    /**
+     * What one server may contribute to a prompt.
+     *
+     * **The people who can inject are not only the users.** A
+     * third-party MCP server decides how many tools it advertises, how
+     * long their names and descriptions are, how large their schemas are
+     * and how much text a call returns — and every one of those reaches
+     * the model verbatim, inside the prompt, as text the model is
+     * disposed to trust. None of it was bounded on this side.
+     *
+     * These are ceilings on somebody else's output, so they are generous
+     * enough not to break a reasonable server and firm enough that a
+     * hostile one cannot crowd out the room: a tool list is a few dozen
+     * entries, not a few thousand.
+     */
+    maxToolsPerServer: int('MCP_MAX_TOOLS_PER_SERVER', 64),
+    maxDescriptionChars: int('MCP_MAX_DESCRIPTION_CHARS', 1024),
+    maxToolNameChars: int('MCP_MAX_TOOL_NAME_CHARS', 64),
+    maxSchemaBytes: int('MCP_MAX_SCHEMA_BYTES', 16 * 1024),
+    maxResultChars: int('MCP_MAX_RESULT_CHARS', 8000),
   },
 
   /** Tool execution limits. */

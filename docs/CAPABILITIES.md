@@ -43,7 +43,7 @@ nothing has yet run against a live provider.
 
 | | |
 |---|---|
-| Agent turns can be synthesized to audio | **built** (provider behind an interface, content-addressed clip cache) |
+| Agent turns can be synthesized to audio | **built** (provider behind an interface, content-addressed clip cache) — the cache has no size bound, see below |
 | The operator can send a recording and have it transcribed and dispatched in one request | **built** |
 | The agent roster is used as recognition vocabulary, so names transcribe correctly | **built** |
 | A real-time audio room where the operator hears agents and talks over them | **partly built** — LiveKit access tokens are real and verified; nothing publishes audio into the room yet |
@@ -54,7 +54,7 @@ nothing has yet run against a live provider.
 | | |
 |---|---|
 | A complete REST API, typed in an enforced contract | **built** (21 routes) |
-| Live streaming of the room to a client | **built** (SSE, with a bound on what may buffer) |
+| Live streaming of the room to a client | **built** (SSE) — but see the correction below |
 | A dependency-free typed client for a mobile or web app | **built** |
 | Bearer-token auth, timing-safe, failing closed | **built** |
 | The React Native app | **not built** |
@@ -85,6 +85,32 @@ This is a capability too, and it is the one the project has spent most of its ti
 | Independent adversarial audit rounds, each attacking the previous round's fixes | **built** — 21 rounds in the original history, all summarised |
 | Comments are held to the same standard as code; a false comment is a defect | **built** |
 | A live smoke test against real providers | **not built** — needs keys and a machine that can install dependencies |
+
+## Two corrections to this document
+
+Written down rather than quietly edited, because an overstated capability
+document is worse than none: it is the thing that stops someone looking.
+
+**1. The SSE stream has backpressure handling, not a bound.** This file
+claimed "a bound on what may buffer". What `stream.controller.ts` actually
+does is check the return value of `res.write`, and while the socket is
+stalled it DROPS `turn.delta` events — which is a sound strategy for a
+token stream, and it keeps one `drain` listener rather than one per event.
+But there is no ceiling on `res.writableLength`, and every non-delta event
+(turn.start, turn.end, message.created) is written regardless of how far
+behind the client is. A slow reader on a busy room can still accumulate
+without limit. In the original history this was measured at 52.6MB
+buffered on one subscriber.
+
+**2. The speech clip cache has no size bound at all.** Every synthesized
+clip is written to `SPEECH_CACHE_DIR` and nothing ever removes one. There
+is no `SPEECH_CACHE_MAX_BYTES` setting and no sweep: the directory grows
+for the life of the deployment, one file per distinct utterance per voice.
+The content-addressing is real and the cache hits work; the cost does not
+stop. Four rounds of the original history were spent getting the eviction
+right, and none of that work is in this tree yet.
+
+Both are in `laststate.md` as open items.
 
 ## What "done" would mean
 

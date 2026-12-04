@@ -79,6 +79,13 @@ Roughly fifteen entries, in rough order of value:
 - `readCappedDetail` returning the empty string for any error body over its limit — a correct
   ceiling and a useless function.
 - Unbounded `Promise.all` fan-out over directory listings.
+- **The speech clip cache has no bound at all** — no `SPEECH_CACHE_MAX_BYTES`, no sweep,
+  nothing ever deletes a clip. Found while auditing this project's own capability document
+  against the code, which is also where the next item came from.
+- **The SSE stream has backpressure handling but no ceiling.** Deltas are dropped while the
+  socket is stalled, which is sound; non-delta events are written regardless, and
+  `res.writableLength` is never checked. Measured at 52.6MB on one subscriber in the original
+  history.
 - The speech clip cache's sweep: the free/rationed split, the tombstones for a delete racing a
   write, the mtime tie-break, and the ceiling that cannot be reached.
 - The summarizer and recalled memory as label channels, which is the same class as entry 3

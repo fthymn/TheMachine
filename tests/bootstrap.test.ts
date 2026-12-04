@@ -98,6 +98,7 @@ function freshModules(env: Record<string, string | undefined>) {
     tools: require('../src/tools/bootstrap-tools'),
     registry: require('../src/tools/tool.registry'),
     projects: require('../src/services/project.service'),
+    speech: require('../src/speech/speech.service'),
   };
 }
 
@@ -534,6 +535,114 @@ test('memory records left behind are enough to resume a delete', async () => {
 
     await mods.repositories.shutdownPersistence();
   } finally {
+    quiet.restore();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('cached audio alone is enough to resume a delete, and an unlistable cache is not "nothing"', async () => {
+  const dataDir = await tempDir('tm-del-audio-');
+  const cacheDir = path.join(dataDir, 'speech-cache');
+  await fs.mkdir(cacheDir, { recursive: true });
+  const quiet = silenceLogs();
+  const realReaddir = fs.readdir;
+
+  try {
+    const mods = freshModules({
+      API_TOKEN: 'a-sufficiently-long-token',
+      ALLOW_UNAUTHENTICATED: undefined,
+      STORAGE_DRIVER: 'memory',
+      MCP_CONFIG_PATH: path.join(dataDir, 'none.json'),
+      VAULT_BASE_DIR: undefined,
+      MEMORY_ENABLED: 'false',
+      SPEECH_ENABLED: 'false',
+      SPEECH_CACHE_DIR: cacheDir,
+      SPEECH_CACHE_MAX_BYTES: '0',
+    });
+    await mods.repositories.initPersistence();
+
+    const project = await mods.projects.projectService.create({
+      name: 'Voiced',
+      description: 'its audio outlives its row',
+    });
+
+    // A clip of this project, named the way the service names them: the
+    // scope prefix is what makes a project's audio findable without a
+    // second index. The prefix is computed here rather than imported,
+    // which is duplication in the FIXTURE — every assertion below goes
+    // through the real service.
+    const { createHash } = require('node:crypto') as typeof import('node:crypto');
+    const prefix = createHash('sha256').update(project.id, 'utf-8').digest('hex').slice(0, 16);
+    const clip = path.join(cacheDir, `${prefix}${'c'.repeat(24)}.mp3`);
+    await fs.writeFile(clip, Buffer.from('audio of a doomed project'));
+
+    // Interrupt the delete AFTER the row is gone, so the clip is the only
+    // residue: no team, no room, no memory records, no project row.
+    const speech = mods.speech as { deleteProjectSpeech: unknown };
+    const realDelete = speech.deleteProjectSpeech;
+    let attempts = 0;
+    (speech as { deleteProjectSpeech: unknown }).deleteProjectSpeech = async (id: string) => {
+      if (attempts++ === 0) throw new Error('EPERM: operation not permitted');
+      return (realDelete as (i: string) => Promise<void>)(id);
+    };
+
+    try {
+      await assert.rejects(() => mods.projects.projectService.delete(project.id), /EPERM/);
+    } finally {
+      (speech as { deleteProjectSpeech: unknown }).deleteProjectSpeech = realDelete;
+    }
+
+    assert.equal(await mods.repositories.repos().projects.findById(project.id), null);
+    assert.equal(
+      await mods.speech.projectSpeechResidue(project.id),
+      true,
+      'a clip on disk must be visible to the resume chain',
+    );
+
+    await assert.doesNotReject(
+      () => mods.projects.projectService.delete(project.id),
+      'cached audio alone must be enough to resume the delete',
+    );
+    assert.deepEqual(await fs.readdir(cacheDir), []);
+
+    // And the mirror: a cache directory that cannot be LISTED is not
+    // evidence of nothing. Answering `false` there is what turned one
+    // EACCES into a project that reported 404 for ever with its audio
+    // still on disk — so the probe answers `true` when it cannot tell,
+    // and the delete surfaces the listing failure instead of a 404.
+    const second = await mods.projects.projectService.create({
+      name: 'Unreadable',
+      description: 'its cache cannot be listed',
+    });
+    await mods.projects.projectService.delete(second.id); // clean, nothing left
+
+    (fs as { readdir: typeof fs.readdir }).readdir = (async (target: string, ...rest: unknown[]) => {
+      if (path.resolve(String(target)) === path.resolve(cacheDir)) {
+        const err = new Error('EACCES: permission denied') as Error & { code: string };
+        err.code = 'EACCES';
+        throw err;
+      }
+      return (realReaddir as (t: string, ...r: unknown[]) => Promise<unknown>)(target, ...rest);
+    }) as typeof fs.readdir;
+
+    try {
+      assert.equal(
+        await mods.speech.projectSpeechResidue(second.id),
+        true,
+        'a directory that cannot be listed must not be reported as empty',
+      );
+      await assert.rejects(
+        () => mods.projects.projectService.delete(second.id),
+        /Could not delete/,
+        'an unlistable cache must surface as a failure, not as a 404',
+      );
+    } finally {
+      (fs as { readdir: typeof fs.readdir }).readdir = realReaddir;
+    }
+
+    await mods.repositories.shutdownPersistence();
+  } finally {
+    (fs as { readdir: typeof fs.readdir }).readdir = realReaddir;
     quiet.restore();
     await fs.rm(dataDir, { recursive: true, force: true });
   }

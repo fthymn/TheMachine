@@ -78,7 +78,12 @@ export class SpeechService {
   }
 
   /** Synthesizes text, returning a cached clip when one exists. */
-  async synthesize(text: string, voice: string): Promise<SpeechClip> {
+  /**
+   * @param scope Which project's audio this is, for deletion. `'adhoc'`
+   * covers clips that belong to no project — a voice preview, the
+   * operator's own line — which only the eviction sweep ever reclaims.
+   */
+  async synthesize(text: string, voice: string, scope = 'adhoc'): Promise<SpeechClip> {
     if (!this.enabled) {
       throw new AppError('Speech is disabled on this deployment', 503);
     }
@@ -97,7 +102,7 @@ export class SpeechService {
     const provider = speechRegistry.get(env.speech.provider);
     const model = env.speech.model;
     const format = env.speech.format;
-    const id = clipId({ text: input, voice, model, format, provider: provider.name });
+    const id = clipId(scope, { text: input, voice, model, format, provider: provider.name });
 
     const cachedBytes = await this.readCache(id, format);
     if (cachedBytes) {
@@ -113,7 +118,7 @@ export class SpeechService {
     }
 
     const result = await provider.synthesize({ text: input, voice, model, format });
-    await this.writeCache(id, format, result.audio);
+    await this.writeCache(id, format, result.audio, scope);
 
     return {
       id,
@@ -135,10 +140,11 @@ export class SpeechService {
     agent: Agent,
     roster: Agent[],
     text: string,
+    projectId: string,
   ): Promise<SpeechClip | null> {
     if (!this.isConfigured()) return null;
     try {
-      return await this.synthesize(text, this.voiceFor(agent, roster));
+      return await this.synthesize(text, this.voiceFor(agent, roster), projectId);
     } catch (err) {
       console.warn(
         `[Speech] ${agent.name} not synthesized: ${err instanceof Error ? err.message : String(err)}`,
@@ -166,7 +172,12 @@ export class SpeechService {
     }
   }
 
-  private async writeCache(id: string, format: AudioFormat, audio: Buffer): Promise<void> {
+  private async writeCache(
+    id: string,
+    format: AudioFormat,
+    audio: Buffer,
+    scope: string,
+  ): Promise<void> {
     const target = this.cachePath(id, format);
     try {
       await fs.mkdir(path.dirname(target), { recursive: true });
@@ -179,11 +190,29 @@ export class SpeechService {
       const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
       await fs.writeFile(temp, audio);
       await fs.rename(temp, target);
+
+      // The project may have been deleted while this synthesis was in
+      // flight. Nothing cancels an in-flight dispatch, and the delete
+      // enumerates names once, so this clip would otherwise be a
+      // servable clip of a project that no longer exists — and with
+      // eviction disabled, nothing would ever collect it.
+      if (isDeletedScope(scope)) {
+        await fs.rm(target, { force: true }).catch(() => undefined);
+        return;
+      }
+
       // Swept after the rename, and told which name was just written, so
       // the clip this caller is about to be handed a URL for is the one
       // entry the sweep will not evict.
       await this.sweepCache(path.basename(target));
     } catch (err) {
+      // A rename into a directory the delete has just removed is an
+      // ordinary interleaving, not a broken cache — but ONLY when there
+      // is evidence of a deletion. Keyed on the errno alone, any ENOENT
+      // read as "the project went away", so a cache directory removed
+      // under the process became a silent miss where it used to report a
+      // fault.
+      if ((err as { code?: string }).code === 'ENOENT' && isDeletedScope(scope)) return;
       // A failed cache write must not fail the synthesis that produced it.
       console.warn(
         `[Speech] cache write failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -333,17 +362,189 @@ function hashToIndex(value: string, buckets: number): number {
   return hash % buckets;
 }
 
-function clipId(input: {
-  text: string;
-  voice: string;
-  model: string;
-  format: string;
-  provider: string;
-}): string {
-  return createHash('sha256')
+/**
+ * The first 16 hex of a scope's hash, used as a clip-id prefix.
+ *
+ * Deleting a project's audio means finding it, and a purely
+ * content-addressed id makes that impossible: the only way to know which
+ * clips belong to a project would be to keep an index, which is a second
+ * source of truth that can disagree with the directory. A prefix makes
+ * the filename itself the index.
+ *
+ * 16 hex is 64 bits of the hash, not 16 characters of padding. A previous
+ * version of this project asserted the WIDTH of such a prefix in a test
+ * and `sha256(scope).slice(0, 8) + '00000000'` passed it — same width, 32
+ * bits, and a collision was found in 92ms. The test that matters asserts
+ * that the value is the hash's own output and that a large sample of real
+ * scopes produces no duplicate.
+ */
+function scopePrefix(scope: string): string {
+  return createHash('sha256').update(scope, 'utf-8').digest('hex').slice(0, 16);
+}
+
+/**
+ * A clip id: the scope prefix, then the content hash.
+ *
+ * Two projects saying the same line in the same voice therefore get two
+ * files, which loses the cross-project deduplication the cache would
+ * otherwise provide. That trade is deliberate: **a cache entry is an
+ * optimisation and may be lost; a deletion is a promise and may not be
+ * skipped.** Shared entries cannot be deleted with either project without
+ * breaking the other, and "we kept your deleted project's audio because
+ * someone else said the same sentence" is not a defensible answer.
+ */
+function clipId(
+  scope: string,
+  input: {
+    text: string;
+    voice: string;
+    model: string;
+    format: string;
+    provider: string;
+  },
+): string {
+  const content = createHash('sha256')
     .update(JSON.stringify(input), 'utf-8')
     .digest('hex')
-    .slice(0, 32);
+    .slice(0, 24);
+  return `${scopePrefix(scope)}${content}`;
+}
+
+/**
+ * Scopes whose audio has been deleted, so a write that finishes late can
+ * clean up after itself.
+ *
+ * `deleteProjectSpeech` enumerates the directory, and nothing cancels an
+ * in-flight synthesis — a fact the floor lock relies on elsewhere. So a
+ * clip whose final name did not exist at scan time is never seen by the
+ * delete: measured with a provider taking 150ms against a delete taking
+ * 1ms, every remaining turn of a four-agent dispatch wrote a servable
+ * clip of a deleted project, and with eviction disabled nothing ever
+ * collected it.
+ *
+ * Bounded, because this is in-process state keyed on a value a caller
+ * chooses. Oldest entries are dropped first; a project deleted long
+ * enough ago has no writes left in flight.
+ */
+const SPEECH_TOMBSTONES = 1024;
+const deletedScopes = new Set<string>();
+
+function isDeletedScope(scope: string): boolean {
+  return deletedScopes.has(scopePrefix(scope));
+}
+
+/**
+ * Exposed for tests. The set is MODULE-global, not process-global: a
+ * test that re-requires this module gets its own, which is why clearing
+ * it between tests is the test's own business.
+ */
+export function forgetDeletedScopes(): void {
+  deletedScopes.clear();
+}
+
+/**
+ * Removes every cached clip of a project.
+ *
+ * Deliberately NOT best-effort. `deleteProjectMemory` propagates its
+ * failures, and an earlier version of this function swallowed every
+ * `fs.rm` rejection — so a project delete reported success with the audio
+ * still servable and nothing in the log, measured with EPERM on unlink.
+ */
+export async function deleteProjectSpeech(projectId: string): Promise<void> {
+  const prefix = scopePrefix(projectId);
+
+  // Tombstoned FIRST, before anything is scanned, so a write that
+  // finishes at any point from here on removes its own clip. Moving this
+  // below the passes closes the interleaving the passes handle and
+  // leaves open the one they cannot see.
+  deletedScopes.add(prefix);
+  if (deletedScopes.size > SPEECH_TOMBSTONES) {
+    deletedScopes.delete(deletedScopes.values().next().value as string);
+  }
+
+  // Keyed by NAME rather than appended: a persistent failure is seen once
+  // per pass, so a list would report one undeletable clip as two.
+  const failures = new Map<string, string>();
+
+  for (let pass = 0; pass < 2; pass++) {
+    // Both passes read the directory. A single pass enumerated names
+    // once, so a rename landing between the `readdir` and the `rm`
+    // produced a clip the scan never saw.
+    let names: string[];
+    try {
+      names = await fs.readdir(env.speech.cacheDir);
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      // A cache directory that is not there holds no clips, and that is
+      // the only listing failure this function can honestly survive.
+      // Keyed on nothing, an EACCES resolved the whole project delete
+      // successfully with every clip still on disk and still servable.
+      if (code === 'ENOENT' || code === 'ENOTDIR') break;
+      failures.set('<listing>', code ?? String(err));
+      break;
+    }
+
+    await Promise.all(
+      names
+        .filter((name) => name.startsWith(prefix))
+        .map(async (name) => {
+          const full = path.join(env.speech.cacheDir, name);
+          try {
+            // Non-files are skipped, as in the sweep: `fs.rm` without
+            // `recursive` throws ERR_FS_EISDIR on a directory, and a
+            // directory named like a clip would otherwise make the
+            // delete fail for ever. It serves no audio, so it is not
+            // this function's business — and `recursive: true` here
+            // would mean deleting a tree on the strength of a prefix.
+            const info = await fs.lstat(full);
+            if (!info.isFile()) return;
+
+            await fs.rm(full, { force: true });
+            failures.delete(name);
+          } catch (err) {
+            const code = (err as { code?: string }).code;
+            // ENOENT is tolerated and is insurance rather than a live
+            // path: `{ force: true }` swallows it already. It is kept
+            // because the sweep's eviction lost that flag once, and a
+            // raced removal must not fail a deletion.
+            if (code !== 'ENOENT') failures.set(name, code ?? String(err));
+          }
+        }),
+    );
+  }
+
+  if (failures.size > 0) {
+    throw new AppError(
+      `Could not delete ${failures.size} cached clip(s) for the project: ` +
+        [...failures].map(([name, code]) => `${name}: ${code}`).join(', '),
+      500,
+    );
+  }
+}
+
+/**
+ * Whether any cached clip of this project is still on disk.
+ *
+ * `ProjectService.delete` removes the project row first and resumes from
+ * residue, so every store it touches has to answer this — otherwise the
+ * throw above makes an interrupted delete unfinishable.
+ *
+ * A directory that cannot be LISTED answers `true`, not `false`. The
+ * probe does not know whether there is residue, and "I cannot tell" has
+ * to mean "do not call this finished": answering `false` is what turned
+ * one EACCES into a project that reported 404 for ever with its audio
+ * still servable.
+ */
+export async function projectSpeechResidue(projectId: string): Promise<boolean> {
+  const prefix = scopePrefix(projectId);
+  try {
+    const names = await fs.readdir(env.speech.cacheDir);
+    return names.some((name: string) => name.startsWith(prefix));
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    return true;
+  }
 }
 
 /** A finished clip: `<hex id>.<format>`, one dot, nothing else. */

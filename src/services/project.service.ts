@@ -1,5 +1,6 @@
 import { newId } from '../utils/id';
 import { deleteProjectMemory, projectMemoryResidue, repos } from '../repositories';
+import { deleteProjectSpeech, projectSpeechResidue } from '../speech/speech.service';
 import {
   Project,
   CreateProjectDTO,
@@ -133,6 +134,7 @@ export class ProjectService {
       // index and was reloaded on every boot — a deleted project that
       // kept talking.
       await deleteProjectMemory(id);
+      await deleteProjectSpeech(id);
       vaultProvider.invalidate(id);
       return;
     }
@@ -144,7 +146,8 @@ export class ProjectService {
       (await repos().teams.findByProjectId(id)) ??
       (await repos().rooms.findMeta(id)) ??
       ((await repos().rooms.findRecentMessages(id, 1)).length > 0 ? true : null) ??
-      ((await projectMemoryResidue(id)) ? true : null);
+      ((await projectMemoryResidue(id)) ? true : null) ??
+      ((await projectSpeechResidue(id)) ? true : null);
 
     if (!residue) throw new NotFoundError('Project', id);
 
@@ -154,6 +157,7 @@ export class ProjectService {
     if (team) await repos().teams.delete(team.id);
     await repos().rooms.deleteRoom(id);
     await deleteProjectMemory(id);
+    await deleteProjectSpeech(id);
     vaultProvider.invalidate(id);
   }
 

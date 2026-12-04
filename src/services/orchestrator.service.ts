@@ -329,7 +329,7 @@ export class OrchestratorService {
       // streaming client renders the reply immediately and the audio
       // follows, while the REST response — still being assembled — can
       // carry the clip for a client that does not stream.
-      const speech = await speechService.speakForAgent(agent, roster, result.content);
+      const speech = await speechService.speakForAgent(agent, roster, result.content, projectId);
       if (speech) {
         roomEvents.publish({
           type: 'turn.speech',

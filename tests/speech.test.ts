@@ -4,6 +4,7 @@ import { createServer, IncomingMessage, Server, ServerResponse } from 'node:http
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 
 const PORT = 4411;
 const CACHE = path.join(os.tmpdir(), `speech-cache-${process.pid}`);
@@ -204,7 +205,7 @@ test('a room turn publishes turn.speech after the text, and carries the clip in 
   unsubscribe();
 
   assert.ok(result.turns[0].speech, 'the REST response carries audio for a non-streaming client');
-  assert.match(result.turns[0].speech.url, /^\/api\/speech\/[a-f0-9]{32}\.mp3$/);
+  assert.match(result.turns[0].speech.url, /^\/api\/speech\/[a-f0-9]{40}\.mp3$/);
 
   const speechIndex = order.indexOf('turn.speech');
   assert.ok(speechIndex > 0, 'turn.speech was published');
@@ -225,7 +226,15 @@ test('a room turn publishes turn.speech after the text, and carries the clip in 
  * nothing.
  */
 function freshSpeech(overrides: Record<string, string | undefined>): {
-  service: { speechService: { synthesize: (t: string, v?: string) => Promise<{ id: string; cached: boolean }>; read: (i: string, f: string) => Promise<Buffer> } };
+  service: {
+    speechService: {
+      synthesize: (t: string, v?: string, s?: string) => Promise<{ id: string; cached: boolean }>;
+      read: (i: string, f: string) => Promise<Buffer>;
+    };
+    deleteProjectSpeech: (id: string) => Promise<void>;
+    projectSpeechResidue: (id: string) => Promise<boolean>;
+    forgetDeletedScopes: () => void;
+  };
   restore: () => void;
 } {
   const previous: Record<string, string | undefined> = {};
@@ -575,6 +584,233 @@ test('the exemption protects the clip just written, not whatever is newest', asy
       'the clip this caller was handed a URL for was evicted by its own write',
     );
   } finally {
+    fresh?.restore();
+    quiet.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a clip id is its scope hash followed by its content hash', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-ids-'));
+  const quiet = silenceLogs();
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+
+    // The prefix is what makes a project's audio findable without a
+    // second index, so two properties matter and a width test checks
+    // neither of them.
+    //
+    // In this project's earlier history a prefix test asserted that the
+    // value was at least 16 characters long and that two random ids
+    // differed. `sha256(scope).slice(0, 8) + '00000000'` passed it — the
+    // same width, 32 bits of entropy, the original defect in a wider
+    // costume — and a collision against it was found in 92ms.
+    //
+    // So: it must BE the hash's own output (padding fails), and a large
+    // sample of real scopes must produce no duplicate.
+    const expected = createHash('sha256').update('project-x', 'utf-8').digest('hex').slice(0, 16);
+    const clip = await fresh.service.speechService.synthesize('merhaba', 'alloy', 'project-x');
+    assert.equal(clip.id.slice(0, 16), expected, 'the prefix must be the scope hash itself');
+    assert.equal(clip.id.length, 40);
+    assert.match(clip.id, /^[a-f0-9]+$/);
+
+    // Same text, different project: different id, so one project's
+    // deletion cannot take another's audio with it.
+    const other = await fresh.service.speechService.synthesize('merhaba', 'alloy', 'project-y');
+    assert.notEqual(other.id, clip.id);
+    // Same text, same project: the cache still works.
+    const again = await fresh.service.speechService.synthesize('merhaba', 'alloy', 'project-x');
+    assert.equal(again.id, clip.id);
+    assert.equal(again.cached, true);
+
+    // No duplicate prefix across a large sample of real scopes.
+    const prefixes = new Set<string>();
+    for (let i = 0; i < 20000; i++) {
+      prefixes.add(createHash('sha256').update(`project-${i}`, 'utf-8').digest('hex').slice(0, 16));
+    }
+    assert.equal(prefixes.size, 20000, 'the prefix collided across 20,000 real scopes');
+  } finally {
+    fresh?.restore();
+    quiet.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('deleting a project removes its clips and leaves other projects alone', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-del-clips-'));
+  const quiet = silenceLogs();
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+    const mine = await fresh.service.speechService.synthesize('benim', 'alloy', 'project-x');
+    const theirs = await fresh.service.speechService.synthesize('onların', 'alloy', 'project-y');
+
+    await fresh.service.deleteProjectSpeech('project-x');
+
+    await assert.rejects(
+      () => fresh!.service.speechService.read(mine.id, 'mp3'),
+      /not found/i,
+      "a deleted project's audio must not be servable",
+    );
+    await assert.doesNotReject(
+      () => fresh!.service.speechService.read(theirs.id, 'mp3'),
+      "another project's audio must survive",
+    );
+  } finally {
+    fresh?.service.forgetDeletedScopes();
+    fresh?.restore();
+    quiet.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a write that finishes after its project was deleted leaves nothing servable', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-late-'));
+  const warn = console.warn;
+  const warnings: string[] = [];
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+
+    // The interleaving the two passes cannot close.
+    //
+    // `deleteProjectSpeech` enumerates names, and nothing cancels an
+    // in-flight synthesis — so a clip whose final name did not exist at
+    // scan time is never seen. Measured with a provider taking 150ms
+    // against a delete taking 1ms: every remaining turn of a four-agent
+    // dispatch wrote a servable clip of a deleted project, and with
+    // eviction disabled nothing ever collected it.
+    //
+    // The scope is tombstoned when the delete starts, so a write
+    // finishing at any point afterwards removes its own clip.
+    await fresh.service.deleteProjectSpeech('project-gone');
+
+    console.warn = (...args: unknown[]): void => void warnings.push(String(args[0]));
+    let clip: { id: string; cached: boolean };
+    try {
+      clip = await fresh.service.speechService.synthesize('geç', 'alloy', 'project-gone');
+    } finally {
+      console.warn = warn;
+    }
+
+    assert.equal(clip.cached, false, 'the synthesis itself still succeeds');
+    assert.deepEqual(
+      await fs.readdir(dir),
+      [],
+      'a clip of a deleted project must not survive the write that produced it',
+    );
+    await assert.rejects(() => fresh!.service.speechService.read(clip.id, 'mp3'), /not found/i);
+    // And it is not reported as a fault: racing a delete is an ordinary
+    // interleaving, not a broken cache.
+    assert.deepEqual(
+      warnings.filter((w) => w.includes('cache write failed')),
+      [],
+      `a raced delete must not be logged as a failure: ${JSON.stringify(warnings)}`,
+    );
+  } finally {
+    fresh?.service.forgetDeletedScopes();
+    fresh?.restore();
+    console.warn = warn;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a cache directory that vanished is still reported as a failure', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-nodir-'));
+  const warn = console.warn;
+  const warnings: string[] = [];
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+
+    // The mirror of the test above. Silencing ENOENT on the errno alone
+    // meant ANY missing-file error read as "the project went away", so a
+    // cache directory removed under the process became a silent miss
+    // where it used to log a fault. It is keyed on evidence of a
+    // deletion — the tombstone — so a genuine ENOENT is still a fault.
+    const realRename = fs.rename;
+    (fs as { rename: typeof fs.rename }).rename = async (from, to) => {
+      await fs.rm(dir, { recursive: true, force: true });
+      return realRename(from, to);
+    };
+    console.warn = (...args: unknown[]): void => void warnings.push(String(args[0]));
+
+    try {
+      await fresh.service.speechService.synthesize('kayıp', 'alloy', 'project-alive');
+    } finally {
+      (fs as { rename: typeof fs.rename }).rename = realRename;
+      console.warn = warn;
+    }
+
+    assert.ok(
+      warnings.some((w) => w.includes('cache write failed')),
+      `a vanished cache directory must be logged: ${JSON.stringify(warnings)}`,
+    );
+  } finally {
+    fresh?.service.forgetDeletedScopes();
+    fresh?.restore();
+    console.warn = warn;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the tombstone is set before the scan, not after it', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-order-'));
+  const quiet = silenceLogs();
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+    const seed = await fresh.service.speechService.synthesize('ön-ek', 'alloy', 'project-z');
+    const prefix = seed.id.slice(0, 16);
+
+    // The ORDERING, which is the load-bearing half of the fix.
+    //
+    // Moving `deletedScopes.add` to after both passes leaves the
+    // late-write test green, because that test awaits the delete to
+    // completion before synthesizing — by which time the tombstone is
+    // set wherever the line lives. The write has to land INSIDE the
+    // delete: after the last enumeration, so no scan can see it, and
+    // before the function returns, so a trailing `add` has not run yet.
+    // Then the writer's own check is the only thing that can catch it,
+    // which is the claim.
+    const realReaddir = fs.readdir;
+    let listings = 0;
+    let late: { id: string } | undefined;
+
+    (fs as { readdir: typeof fs.readdir }).readdir = (async (t: string, ...rest: unknown[]) => {
+      const out = await (realReaddir as (t: string, ...r: unknown[]) => Promise<unknown>)(
+        t,
+        ...rest,
+      );
+      listings++;
+      // The second pass is the last one this delete performs.
+      if (listings === 2 && !late) {
+        late = await fresh!.service.speechService.synthesize('geç-kalan', 'alloy', 'project-z');
+      }
+      return out;
+    }) as typeof fs.readdir;
+
+    try {
+      await fresh.service.deleteProjectSpeech('project-z');
+    } finally {
+      (fs as { readdir: typeof fs.readdir }).readdir = realReaddir;
+    }
+
+    assert.ok(listings >= 2, `both passes must enumerate: ${listings}`);
+    assert.ok(late, 'the fixture must have written a clip during the delete');
+    assert.deepEqual(
+      (await fs.readdir(dir)).filter((n) => n.startsWith(prefix)),
+      [],
+      'a clip written after the last scan must remove itself',
+    );
+  } finally {
+    fresh?.service.forgetDeletedScopes();
     fresh?.restore();
     quiet.restore();
     await fs.rm(dir, { recursive: true, force: true });

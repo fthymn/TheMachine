@@ -68,7 +68,7 @@ nothing has yet run against a live provider.
 | Swappable storage: SQLite, JSON snapshot, in-memory, one parity suite | **built** |
 | Every limit is a documented setting, not a literal | **built** |
 | Graceful shutdown, flushing pending writes | **built** |
-| Deleting a project removes its room, its team, its memory — and finishes the job if interrupted | **built** |
+| Deleting a project removes its room, its team, its memory, its cached audio — and finishes the job if interrupted | **built** |
 | A stalled provider cannot hold a room's dispatch lock for ever | **built** |
 | Health and status endpoints reporting which providers and MCP servers are usable | **built** |
 | Docker and CI | **partly built** — both exist, neither has run green with dependencies installed |

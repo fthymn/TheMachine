@@ -109,6 +109,7 @@ test('every store the project delete touches has a probe in its resume branch', 
     ['repos().teams.delete', 'teams.findByProjectId'],
     ['repos().rooms.deleteRoom', 'rooms.findMeta'],
     ['deleteProjectMemory', 'projectMemoryResidue'],
+    ['deleteProjectSpeech', 'projectSpeechResidue'],
   ];
 
   for (const [removal, probe] of stores) {
@@ -126,7 +127,7 @@ test('every store the project delete touches has a probe in its resume branch', 
   const removals = [...body.matchAll(/\b(deleteProject[A-Za-z]+|delete(?:Room)?)\(/g)].map(
     (m) => m[1],
   );
-  const known = new Set(['delete', 'deleteRoom', 'deleteProjectMemory']);
+  const known = new Set(['delete', 'deleteRoom', 'deleteProjectMemory', 'deleteProjectSpeech']);
   const unknown = [...new Set(removals)].filter((name) => !known.has(name));
   assert.deepEqual(
     unknown,

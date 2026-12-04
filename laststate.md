@@ -80,8 +80,9 @@ Roughly fifteen entries, in rough order of value:
   ceiling and a useless function.
 - Unbounded `Promise.all` fan-out over directory listings.
 - ~~The speech clip cache has no bound at all~~ — **closed**, with the eviction rules the
-  original history spent four rounds on. What remains of that entry: nothing deletes the clips
-  of a DELETED project, because `deleteProjectSpeech` does not exist in this tree yet.
+  original history spent four rounds on, and ~~nothing deletes the clips of a deleted
+  project~~ — also closed: clip ids are scope-prefixed, `deleteProjectSpeech` runs from
+  `ProjectService.delete`, and a write that finishes after the delete removes its own clip.
 - ~~The SSE stream has backpressure handling but no ceiling~~ — **closed**.
   `STREAM_MAX_BUFFERED_BYTES` bounds one subscriber's unflushed buffer and disconnects it past
   the ceiling, which a reconnect recovers from because the first frame is a room snapshot.

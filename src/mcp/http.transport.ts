@@ -36,6 +36,19 @@ export class HttpTransport implements IMcpTransport {
     await this.post(payload);
   }
 
+  /**
+   * Nothing to announce, and that is a property of the transport.
+   *
+   * HTTP has no connection to die: every request stands alone, so a
+   * server that has gone away is discovered by the next request failing,
+   * not by a close. Recorded as a deliberate no-op rather than left
+   * unimplemented, because "this interface method does nothing here" and
+   * "somebody forgot" look identical otherwise.
+   */
+  onClose(): void {
+    // See above.
+  }
+
   async close(): Promise<void> {
     // Stateless.
   }

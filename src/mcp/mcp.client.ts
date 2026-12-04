@@ -33,6 +33,7 @@ import {
  */
 export class McpClient {
   private transport: IMcpTransport | null = null;
+  private closeHandler: ((reason: Error) => void) | null = null;
   private nextId = 1;
 
   constructor(private readonly config: McpServerConfig) {}
@@ -41,9 +42,24 @@ export class McpClient {
     return this.config.name;
   }
 
+  /**
+   * Registers a handler for the transport dying under us.
+   *
+   * The handler is kept HERE rather than handed straight to a transport,
+   * because the transport is created inside `connect()` — so a caller
+   * doing the natural thing (register, then connect) would have attached
+   * it to nothing. It is re-attached on every connect, which is also what
+   * makes it survive a reconnect.
+   */
+  onClose(handler: (reason: Error) => void): void {
+    this.closeHandler = handler;
+    this.transport?.onClose(handler);
+  }
+
   /** Connects, performs the MCP handshake, and returns the server's tools. */
   async connect(): Promise<ITool[]> {
     this.transport = this.createTransport();
+    if (this.closeHandler) this.transport.onClose(this.closeHandler);
     await this.transport.start();
 
     await this.call('initialize', {

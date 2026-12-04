@@ -21,6 +21,7 @@ import {
  */
 export class StdioTransport implements IMcpTransport {
   private child: ChildProcessWithoutNullStreams | null = null;
+  private closeHandler: ((reason: Error) => void) | null = null;
   private readonly pending = new Map<
     number,
     { resolve: (r: JsonRpcResponse) => void; reject: (e: Error) => void }
@@ -77,11 +78,14 @@ export class StdioTransport implements IMcpTransport {
     // in-flight dispatch.
     child.on('exit', (code: number | null) => {
       this.child = null;
-      this.failAll(new Error(`MCP server exited with code ${code}`));
+      const reason = new Error(`MCP server exited with code ${code}`);
+      this.failAll(reason);
+      this.announceClose(reason);
     });
     child.on('error', (err: Error) => {
       this.child = null;
       this.failAll(err);
+      this.announceClose(err);
     });
     // A broken pipe is a normal way for a child to end. It must be
     // handled, not thrown.
@@ -137,7 +141,51 @@ export class StdioTransport implements IMcpTransport {
    * for the life of this process, with the transport no longer able to
    * observe it. So: close stdin, ask politely, then insist.
    */
+  onClose(handler: (reason: Error) => void): void {
+    this.closeHandler = handler;
+  }
+
+  /**
+   * Tells the manager, once.
+   *
+   * A protocol fault closes the child and the child then exits, so the
+   * same death does arrive here twice — and clearing the handler makes
+   * the second one a no-op.
+   *
+   * **What that is worth, measured rather than assumed.** Three attempts
+   * to write a failing test for it all came back green, and the reason is
+   * the design: `close()` clears the handler before killing the child AND
+   * awaits its exit, so both announcements are finished before `close()`
+   * returns — long before any reconnect can be requested. The double
+   * withdrawal is therefore harmless in every path this system can take:
+   * the second `unregisterPrefix` removes nothing, because nothing has
+   * been registered in between.
+   *
+   * An earlier version of this comment claimed the opposite — that a
+   * reconnect landing between the two announcements would lose its tools.
+   * That interleaving cannot happen here, and a comment asserting a
+   * hazard that the code prevents is as misleading as one asserting
+   * safety that it does not. Stated plainly instead: this clearing has no
+   * behavioural test, it is insurance against the ordering above
+   * changing, and the line that actually carries the property today is
+   * the `closeHandler = null` in `close()`.
+   *
+   * A separate `announced` flag was also kept here once. It was
+   * unreachable for the same reason and a mutation removing it left the
+   * suite green, so it is gone: two mechanisms for one invariant is one
+   * more than is needed, and the spare is the one nothing can test.
+   */
+  private announceClose(reason: Error): void {
+    const handler = this.closeHandler;
+    this.closeHandler = null;
+    if (handler) handler(reason);
+  }
+
   async close(): Promise<void> {
+    // This side hanging up is not a death to announce: the caller
+    // already knows, and `McpManager.disconnect` withdraws the tools
+    // itself. Clearing the handler is what makes that true.
+    this.closeHandler = null;
     this.failAll(new Error('MCP transport closed'));
 
     const child = this.child;
@@ -249,15 +297,13 @@ export class StdioTransport implements IMcpTransport {
         `MCP server emitted over ${env.mcp.maxLineBytes} bytes with no newline`,
       );
       this.failAll(fault);
+      // Announced BEFORE closing, because `close()` clears the handler:
+      // right for an operator hanging up, wrong for a protocol fault.
+      // Without this the server stayed advertised as connected with its
+      // tools still registered, and every later call to them answered
+      // "MCP transport not started".
+      this.announceClose(fault);
       void this.close();
-      // KNOWN GAP, not yet closed: this close is silent. `McpManager`
-      // withdraws a server's tools only from its own disconnect path, so
-      // after this fault the server stays advertised as connected with
-      // its tools still registered, and every later call to them answers
-      // "MCP transport not started". Closing that needs a close
-      // announcement on the transport interface and a handler in the
-      // manager, which is a separate change with its own test rather
-      // than a rider on this one.
     }
   }
 

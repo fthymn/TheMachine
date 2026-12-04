@@ -61,6 +61,20 @@ export type McpServerConfig =
  */
 export interface IMcpTransport {
   start(): Promise<void>;
+  /**
+   * Called when the transport dies on its own, with the reason.
+   *
+   * Not the same thing as `close()`, which is this side hanging up. A
+   * server that exits, or that breaks the protocol badly enough to be
+   * dropped, leaves its tools registered and its status reading
+   * `connected: true` unless somebody is told — and then every later call
+   * to one of those tools answers "transport not started", which is a
+   * confusing way to say "that server is gone".
+   *
+   * Announced at most once, so a fault followed by the child's exit does
+   * not withdraw the same tools twice.
+   */
+  onClose(handler: (reason: Error) => void): void;
   /** Sends a request and resolves with the matching response. */
   request(payload: JsonRpcRequest): Promise<JsonRpcResponse>;
   /** Fire-and-forget; notifications have no id and no reply. */

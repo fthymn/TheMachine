@@ -1,12 +1,64 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import os from 'node:os';
+import { promises as fs } from 'node:fs';
 import { env } from '../src/config/env';
 import { McpClient } from '../src/mcp/mcp.client';
 import { ToolRegistry } from '../src/tools/tool.registry';
 import { ITool } from '../src/tools/tool.types';
 
 const ctx = { projectId: 'p1', agentId: 'a1', agentName: 'Claude Opus' };
+
+/* eslint-disable @typescript-eslint/no-require-imports */
+/**
+ * A manager and a registry built on a fresh `env`.
+ *
+ * `loadConfigs` reads `env.mcp.configPath`, which is captured at module
+ * load, so pointing the manager at a test config means re-requiring the
+ * env module and everything that closed over it. The manager and the
+ * registry must come from the SAME re-required graph as each other —
+ * otherwise the manager registers tools into one registry while the test
+ * inspects another, and the test passes with nothing wired.
+ */
+function freshMcp(overrides: Record<string, string | undefined>): {
+  manager: { mcpManager: { connectAll: () => Promise<void>; status: () => Array<Record<string, unknown>>; disconnectAll: () => Promise<void> } };
+  registry: { toolRegistry: { definitions: () => Array<{ name: string }> } };
+  restore: () => void;
+} {
+  const previous: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(overrides)) {
+    previous[key] = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+
+  const paths = [
+    '../src/config/env',
+    '../src/tools/tool.registry',
+    '../src/mcp/mcp.client',
+    '../src/mcp/stdio.transport',
+    '../src/mcp/http.transport',
+    '../src/mcp/mcp.manager',
+  ];
+  for (const p of paths) delete require.cache[require.resolve(p)];
+
+  const registry = require('../src/tools/tool.registry');
+  const manager = require('../src/mcp/mcp.manager');
+
+  return {
+    manager,
+    registry,
+    restore: () => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      for (const p of paths) delete require.cache[require.resolve(p)];
+    },
+  };
+}
+/* eslint-enable @typescript-eslint/no-require-imports */
 
 /** The compiled helper sits beside this file in dist/tests/helpers. */
 const SERVER = path.join(__dirname, 'helpers', 'fake-mcp-server.js');
@@ -307,5 +359,209 @@ test('a hostile tool name cannot forge a line in the tool list', async () => {
   } finally {
     quiet.restore();
     await client?.disconnect();
+  }
+});
+
+test('a server that dies has its tools withdrawn and its status corrected', async () => {
+  // Driving the MANAGER, not the registry.
+  //
+  // A test that withdrew the tools itself and then asserted they were
+  // gone would prove `toolRegistry.unregisterPrefix` works — a different
+  // unit — and the entire manager-side withdrawal could be deleted with
+  // the suite still green. That mistake has been made in this repository
+  // before, so the production path is driven: a real config file, the
+  // real manager, a real child process that exits.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-mcp-close-'));
+  const configPath = path.join(dir, 'mcp.config.json');
+  const warn = console.warn;
+  const log = console.log;
+  const lines: string[] = [];
+
+  try {
+    // A server that answers the handshake and the tool list, then exits
+    // when told to. `quit_now` is its own tool, so the death happens
+    // through the production path rather than by killing a pid.
+    const script = path.join(dir, 'mortal-server.js');
+    await fs.writeFile(
+      script,
+      [
+        "let carry = '';",
+        "process.stdin.setEncoding('utf-8');",
+        "process.stdin.on('data', (chunk) => {",
+        '  carry += chunk;',
+        "  const lines = carry.split('\\n');",
+        '  carry = lines.pop();',
+        '  for (const line of lines) {',
+        '    if (!line.trim()) continue;',
+        '    const m = JSON.parse(line);',
+        "    if (m.method === 'notifications/initialized') continue;",
+        "    if (m.method === 'initialize') {",
+        "      send(m.id, { protocolVersion: '2024-11-05', capabilities: { tools: {} },",
+        "        serverInfo: { name: 'mortal', version: '1.0.0' } });",
+        "    } else if (m.method === 'tools/list') {",
+        "      send(m.id, { tools: [{ name: 'quit_now', description: 'exits',",
+        "        inputSchema: { type: 'object', properties: {} } }] });",
+        "    } else if (m.method === 'tools/call') {",
+        '      process.exit(3);',
+        '    } else { send(m.id, {}); }',
+        '  }',
+        '});',
+        'function send(id, result) {',
+        "  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');",
+        '}',
+      ].join('\n'),
+    );
+
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        mcpServers: {
+          mortal: { command: process.execPath, args: [script] },
+        },
+      }),
+    );
+
+    const fresh = freshMcp({ MCP_CONFIG_PATH: configPath });
+    console.warn = (...args: unknown[]): void => void lines.push(String(args[0]));
+    console.log = (): void => undefined;
+
+    try {
+      await fresh.manager.mcpManager.connectAll();
+
+      // Connected, advertised, callable.
+      assert.deepEqual(
+        fresh.registry.toolRegistry.definitions().map((d) => d.name),
+        ['mortal__quit_now'],
+      );
+      assert.equal(fresh.manager.mcpManager.status()[0].connected, true);
+
+      // Kill it the way a real server dies: from inside a call, executed
+      // through the registry, which is what the orchestrator does — not
+      // by fishing the tool object out and invoking it directly.
+      await (
+        fresh.registry.toolRegistry as unknown as {
+          execute: (c: unknown, x: unknown) => Promise<unknown>;
+        }
+      )
+        .execute({ id: 'c1', name: 'mortal__quit_now', arguments: {} }, ctx)
+        .catch(() => undefined);
+
+      // The child's exit is asynchronous; wait for the announcement
+      // rather than sleeping a fixed amount.
+      for (
+        let i = 0;
+        i < 200 && fresh.registry.toolRegistry.definitions().length > 0;
+        i++
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      assert.deepEqual(
+        fresh.registry.toolRegistry.definitions().map((d) => d.name),
+        [],
+        'a dead server must not keep offering its tools to every dispatch',
+      );
+      const status = fresh.manager.mcpManager.status()[0];
+      assert.equal(status.connected, false, 'the status endpoint claimed the server was fine');
+      assert.equal(status.toolCount, 0);
+      assert.match(String(status.error), /exited with code 3/);
+      assert.ok(
+        lines.some((l) => l.includes('mcp.server.closed')),
+        `the death was not logged: ${JSON.stringify(lines)}`,
+      );
+    } finally {
+      console.warn = warn;
+      console.log = log;
+      await fresh.manager.mcpManager.disconnectAll().catch(() => undefined);
+      fresh.restore();
+    }
+  } finally {
+    console.warn = warn;
+    console.log = log;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a reconnect after a fault is not undone by the old death', async () => {
+  // What this does and does not prove, because the first version of it
+  // claimed more than it showed.
+  //
+  // It pins the end-to-end property an operator cares about: fault,
+  // withdraw, reconnect, and the reconnected tools are still there a
+  // moment later. That is worth having and it is red if the withdrawal
+  // or the subscription is broken.
+  //
+  // It does NOT prove anything about the once-only announcement. It was
+  // written to, three ways, and stayed green each time: `close()` clears
+  // the handler before killing the child and awaits its exit, so both
+  // announcements complete before a reconnect can even be requested.
+  // Removing the clearing from `announceClose` is green; removing it from
+  // `close()` is green too. The transport's doc block now records that,
+  // instead of leaving the claim attached to a test that cannot show it.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-mcp-twice-'));
+  const configPath = path.join(dir, 'mcp.config.json');
+  const warn = console.warn;
+  const log = console.log;
+
+  try {
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        mcpServers: {
+          flaky: { command: process.execPath, args: [HOSTILE, 'oversize'] },
+        },
+      }),
+    );
+
+    const fresh = freshMcp({ MCP_CONFIG_PATH: configPath });
+    console.warn = (): void => undefined;
+    console.log = (): void => undefined;
+
+    try {
+      const registry = fresh.registry.toolRegistry;
+      await fresh.manager.mcpManager.connectAll();
+      assert.ok(registry.definitions().length > 0, 'the first connect must register tools');
+
+      // The fault: a single reply over the transport's line ceiling.
+      await (
+        fresh.registry.toolRegistry as unknown as {
+          execute: (c: unknown, x: unknown) => Promise<unknown>;
+        }
+      )
+        .execute({ id: 'c1', name: 'flaky__ok_tool', arguments: {} }, ctx)
+        .catch(() => undefined);
+
+      for (let i = 0; i < 200 && registry.definitions().length > 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(registry.definitions().length, 0, 'the fault must withdraw the tools');
+
+      // The operator reconnects while the old child is still dying.
+      await fresh.manager.mcpManager.connectAll();
+      assert.ok(registry.definitions().length > 0, 'the reconnect must register tools again');
+
+      // Now let the first child's exit arrive. With the guard it changes
+      // nothing; without it, it withdraws what the reconnect registered.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+
+      assert.ok(
+        registry.definitions().length > 0,
+        'a second announcement of the first death withdrew the reconnected tools',
+      );
+      assert.equal(
+        fresh.manager.mcpManager.status()[0].connected,
+        true,
+        'the reconnected server must not be marked dead by the old death',
+      );
+    } finally {
+      console.warn = warn;
+      console.log = log;
+      await fresh.manager.mcpManager.disconnectAll().catch(() => undefined);
+      fresh.restore();
+    }
+  } finally {
+    console.warn = warn;
+    console.log = log;
+    await fs.rm(dir, { recursive: true, force: true });
   }
 });

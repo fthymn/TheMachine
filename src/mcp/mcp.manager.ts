@@ -37,6 +37,9 @@ class McpManager {
 
   private async connectOne(config: McpServerConfig): Promise<void> {
     const client = new McpClient(config);
+    // Registered BEFORE connecting, so a server that dies during the
+    // handshake is reported the same way as one that dies an hour later.
+    client.onClose((reason) => this.onTransportClose(config, reason));
     try {
       const tools = await client.connect();
       toolRegistry.registerAll(tools);
@@ -61,6 +64,42 @@ class McpManager {
       console.warn(`[MCP] ${config.name} unavailable: ${reason}`);
       await client.disconnect().catch(() => undefined);
     }
+  }
+
+  /**
+   * A server died on its own: withdraw its tools and say so.
+   *
+   * Without this, a transport that failed left its tools registered and
+   * its status reading `connected: true`, so every dispatch kept offering
+   * them to every agent and every call answered "MCP transport not
+   * started" — a confusing way to say "that server is gone". The status
+   * endpoint said the server was fine.
+   *
+   * Deliberately NOT a reconnect. Retrying a server that just broke the
+   * protocol, inside a dispatch, is how one bad server becomes a loop;
+   * reconnecting is an operator action (`disconnect` then `connectAll`).
+   * This only makes the failure visible and stops advertising what is not
+   * there.
+   */
+  private onTransportClose(config: McpServerConfig, reason: Error): void {
+    toolRegistry.unregisterPrefix(`${config.name}__`);
+    this.clients.delete(config.name);
+    this.statuses.set(config.name, {
+      name: config.name,
+      transport: config.transport,
+      connected: false,
+      toolCount: 0,
+      error: reason.message,
+    });
+    console.warn(
+      JSON.stringify({
+        at: new Date().toISOString(),
+        level: 'warn',
+        event: 'mcp.server.closed',
+        server: config.name,
+        error: reason.message,
+      }),
+    );
   }
 
   /** Withdraws a server's tools and stops it. */

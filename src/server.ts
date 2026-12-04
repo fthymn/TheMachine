@@ -18,6 +18,11 @@ async function bootstrap(): Promise<void> {
   // Persistence next: services resolve repositories lazily, but the
   // seeder runs immediately, so the container has to exist first.
   await initPersistence();
+  // Before anything can take a floor, and before the listener accepts a
+  // request: a floor held by a dispatch that died with the process is
+  // cleared here, which is the only moment at which no in-flight
+  // dispatch can exist. See releaseAllFloors.
+  await releaseAllFloors();
   await seedDatabase();
   await bootstrapTools();
 
@@ -61,6 +66,9 @@ async function bootstrap(): Promise<void> {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await mcpManager.disconnectAll();
+      // A courtesy, not the guarantee — the boot call above is. This one
+      // only ever runs for the shutdowns that reach this handler, which
+      // are not the ones that leave a floor held.
       await releaseAllFloors();
       await shutdownPersistence();
       console.log('[Shutdown] clean');

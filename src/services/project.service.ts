@@ -332,9 +332,23 @@ export const projectService = new ProjectService();
 /**
  * Clears every room's active speaker.
  *
- * Run on shutdown: a dispatch interrupted mid-turn leaves the floor
- * held, and no other code path clears it — so without this a restart
- * inherits a room that reports an agent speaking forever.
+ * **Run on BOOT.** The shutdown call is a courtesy; this one is the
+ * guarantee.
+ *
+ * A dispatch interrupted mid-turn leaves the floor held, and no other
+ * code path clears it. Clearing it only on the way out covers exactly
+ * the shutdowns that reach the handler — and a floor is left held
+ * precisely when one does not: SIGKILL, an OOM kill, a power loss, a
+ * container evicted mid-dispatch. In every one of those the next boot
+ * inherited a room that reported an agent speaking for ever and refused
+ * every later dispatch, with no way to clear it short of editing the
+ * database.
+ *
+ * This is the same shape as "a guard is worth its odds of being armed":
+ * cleanup that runs on the happy path is not cleanup for the case that
+ * needs it. Boot is the moment no in-flight dispatch can exist, which
+ * makes it the only moment this is unconditionally safe — and it is why
+ * it must run BEFORE the listener accepts a request.
  */
 export async function releaseAllFloors(): Promise<void> {
   const projects = await repos().projects.findAll();

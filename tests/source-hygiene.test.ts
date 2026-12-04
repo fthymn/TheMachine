@@ -135,3 +135,55 @@ test('every store the project delete touches has a probe in its resume branch', 
     `a new per-project removal needs a residue probe and an entry above: ${unknown.join(', ')}`,
   );
 });
+
+test('the floors are released on boot, unconditionally', () => {
+  // Structural, and it has to be: `express` is not installed in this
+  // build environment, so no test in this suite can start the listener.
+  // What that leaves is pinning the statement — and the previous
+  // generation of this check shows how narrow a pin can be.
+  //
+  // It compared three `indexOf` positions, which detects REORDERING and
+  // not removal: wrapping the call in `if (process.env.X === 'true')`, or
+  // moving it into a function nothing calls, left all three tokens
+  // present and in the required order with the floors unreleased. Then
+  // the version that pinned the line's exact text was defeated by
+  // `const releaseAllFloors = async () => undefined;` inserted above it,
+  // which leaves the pinned line exactly where the test requires and
+  // makes it a no-op.
+  //
+  // So three assertions: the statement verbatim, no local binding may
+  // shadow the name, and the name must be the imported one. What this
+  // still cannot catch, stated rather than left implied: a mutation that
+  // renames the import and calls the renamed binding. That needs a
+  // parser.
+  const source = readFileSync(path.join(ROOT, 'src', 'server.ts'), 'utf-8');
+
+  assert.match(
+    source,
+    /^ {2}await releaseAllFloors\(\);$/m,
+    'server.ts must call releaseAllFloors as an unconditional top-level statement',
+  );
+  assert.doesNotMatch(
+    source,
+    /\b(?:const|let|var|function)\s+releaseAllFloors\b/,
+    'nothing in server.ts may shadow the releaseAllFloors import',
+  );
+  assert.match(
+    source,
+    /import\s*\{[^}]*\breleaseAllFloors\b[^}]*\}\s*from/,
+    'releaseAllFloors must be the imported binding',
+  );
+
+  // And it runs on BOOT, before the listener: a release that only
+  // happens on shutdown covers exactly the exits that do not leave a
+  // floor held.
+  const release = source.search(/^ {2}await releaseAllFloors\(\);$/m);
+  const persistence = source.indexOf('await initPersistence()');
+  const listen = source.indexOf('app.listen(');
+  assert.ok(persistence !== -1 && listen !== -1, 'server.ts must boot persistence and listen');
+  assert.ok(
+    release > persistence,
+    'the floors can only be released once persistence is initialised',
+  );
+  assert.ok(release < listen, 'the floors must be released before the listener accepts requests');
+});

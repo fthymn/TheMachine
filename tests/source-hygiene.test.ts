@@ -186,4 +186,15 @@ test('the floors are released on boot, unconditionally', () => {
     'the floors can only be released once persistence is initialised',
   );
   assert.ok(release < listen, 'the floors must be released before the listener accepts requests');
+
+  // The claim here is the ORDER, not an exact line.
+  //
+  // Moving the call to just above `app.listen` keeps this test green, and
+  // it should: nothing can take a floor before the listener accepts a
+  // request, so anywhere between `initPersistence` and `app.listen` is
+  // equally correct. That mutation is recorded as behaviour-preserving
+  // rather than counted as a verified revert — contriving an assertion to
+  // redden it would pin this file's current layout instead of its
+  // behaviour, which is how a structural test turns into a tax on
+  // refactoring.
 });

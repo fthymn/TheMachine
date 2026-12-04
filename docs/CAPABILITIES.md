@@ -54,7 +54,7 @@ nothing has yet run against a live provider.
 | | |
 |---|---|
 | A complete REST API, typed in an enforced contract | **built** (21 routes) |
-| Live streaming of the room to a client | **built** (SSE) — but see the correction below |
+| Live streaming of the room to a client | **built** (SSE, with backpressure handling and a ceiling on one subscriber's write buffer) |
 | A dependency-free typed client for a mobile or web app | **built** |
 | Bearer-token auth, timing-safe, failing closed | **built** |
 | The React Native app | **not built** |
@@ -91,16 +91,15 @@ This is a capability too, and it is the one the project has spent most of its ti
 Written down rather than quietly edited, because an overstated capability
 document is worse than none: it is the thing that stops someone looking.
 
-**1. The SSE stream has backpressure handling, not a bound.** This file
-claimed "a bound on what may buffer". What `stream.controller.ts` actually
-does is check the return value of `res.write`, and while the socket is
-stalled it DROPS `turn.delta` events — which is a sound strategy for a
-token stream, and it keeps one `drain` listener rather than one per event.
-But there is no ceiling on `res.writableLength`, and every non-delta event
-(turn.start, turn.end, message.created) is written regardless of how far
-behind the client is. A slow reader on a busy room can still accumulate
-without limit. In the original history this was measured at 52.6MB
-buffered on one subscriber.
+**1. The SSE stream had backpressure handling, not a bound.** ~~This file
+claimed "a bound on what may buffer".~~ **Closed.** The
+delta-dropping was and is correct for the token firehose; what was missing
+was a ceiling on everything else, since non-delta frames are delivered
+regardless (a client that silently misses a `message.created` has a
+transcript that is quietly wrong). `STREAM_MAX_BUFFERED_BYTES` now bounds
+one subscriber's unflushed buffer and disconnects it past the ceiling —
+the right trade, because the first frame of a stream is a room snapshot,
+so a reconnect resynchronises by design.
 
 **2. The speech clip cache had no size bound at all.** ~~Every
 synthesized clip is written to `SPEECH_CACHE_DIR` and nothing ever removes

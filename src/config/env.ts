@@ -258,6 +258,25 @@ export const env = {
   },
 
   /** Model Context Protocol servers. */
+  stream: {
+    /**
+     * Ceiling on one SSE subscriber's unflushed write buffer, in bytes.
+     *
+     * Dropping `turn.delta` frames while the socket is stalled bounds the
+     * token firehose, and that is the common case. It does not bound the
+     * rest: `message.created`, `turn.completed`, `tool.result` and the
+     * others are delivered regardless, because a client that misses one
+     * has a transcript that is quietly wrong — a worse outcome than a
+     * reconnect. So they queue, and a consumer that never drains queues
+     * them without limit. Measured at 52.6MB on a single subscriber in
+     * this project's earlier history.
+     *
+     * At this ceiling the subscriber is disconnected instead. It can
+     * reconnect, and the stream's first frame is a room snapshot, so a
+     * reconnect resynchronises by design.
+     */
+    maxBufferedBytes: int('STREAM_MAX_BUFFERED_BYTES', 8 * 1024 * 1024, 1),
+  },
   mcp: {
     /** JSON file using the same `mcpServers` shape other MCP hosts use. */
     configPath: str('MCP_CONFIG_PATH', './mcp.config.json'),

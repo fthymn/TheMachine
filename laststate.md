@@ -82,10 +82,9 @@ Roughly fifteen entries, in rough order of value:
 - ~~The speech clip cache has no bound at all~~ — **closed**, with the eviction rules the
   original history spent four rounds on. What remains of that entry: nothing deletes the clips
   of a DELETED project, because `deleteProjectSpeech` does not exist in this tree yet.
-- **The SSE stream has backpressure handling but no ceiling.** Deltas are dropped while the
-  socket is stalled, which is sound; non-delta events are written regardless, and
-  `res.writableLength` is never checked. Measured at 52.6MB on one subscriber in the original
-  history.
+- ~~The SSE stream has backpressure handling but no ceiling~~ — **closed**.
+  `STREAM_MAX_BUFFERED_BYTES` bounds one subscriber's unflushed buffer and disconnects it past
+  the ceiling, which a reconnect recovers from because the first frame is a room snapshot.
 - The speech clip cache's sweep: the free/rationed split, the tombstones for a delete racing a
   write, the mtime tie-break, and the ceiling that cannot be reached.
 - The summarizer and recalled memory as label channels, which is the same class as entry 3

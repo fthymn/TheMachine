@@ -11,10 +11,25 @@ function str(key: string, fallback = ''): string {
   return process.env[key]?.trim() || fallback;
 }
 
-function int(key: string, fallback: number): number {
+/**
+ * An integer setting, with an optional floor.
+ *
+ * `min` is opt-in rather than defaulting to 1, because some of these
+ * settings legitimately accept 0 ("disable this") and a blanket floor
+ * would silently turn that into 1. Where a floor is given, a value under
+ * it is clamped and the clamp is logged — a setting that is quietly
+ * ignored is worse than one that is refused, since the operator goes on
+ * believing the number they wrote is in force.
+ */
+function int(key: string, fallback: number, min?: number): number {
   const raw = process.env[key];
   const parsed = raw ? Number(raw) : NaN;
-  return Number.isFinite(parsed) ? parsed : fallback;
+  if (!Number.isFinite(parsed)) return fallback;
+  if (min !== undefined && parsed < min) {
+    console.warn(`[Config] ${key}=${raw} is below the minimum ${min}; using ${min}`);
+    return min;
+  }
+  return parsed;
 }
 
 import { AgentProvider } from '../models';
@@ -168,6 +183,15 @@ export const env = {
     format: pick(str('SPEECH_FORMAT', 'mp3'), ['mp3', 'wav', 'opus'] as const, 'mp3'),
     /** Long turns are truncated rather than refused; the text is in the transcript. */
     maxChars: int('SPEECH_MAX_CHARS', 2_000),
+    /**
+     * Ceiling on the clip cache, in bytes. 0 disables eviction.
+     *
+     * Without this the directory grew for the life of the deployment —
+     * one file per distinct utterance per voice, never removed by
+     * anything. The floor is 0 rather than 1 because "no eviction" is a
+     * legitimate choice for a deployment with a scheduled cleaner.
+     */
+    cacheMaxBytes: int('SPEECH_CACHE_MAX_BYTES', 512 * 1024 * 1024, 0),
     cacheDir: str('SPEECH_CACHE_DIR', './.data/speech'),
     timeoutMs: int('SPEECH_TIMEOUT_MS', 60_000),
   },

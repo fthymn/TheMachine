@@ -43,7 +43,7 @@ nothing has yet run against a live provider.
 
 | | |
 |---|---|
-| Agent turns can be synthesized to audio | **built** (provider behind an interface, content-addressed clip cache) — the cache has no size bound, see below |
+| Agent turns can be synthesized to audio | **built** (provider behind an interface, content-addressed clip cache, bounded by `SPEECH_CACHE_MAX_BYTES`) |
 | The operator can send a recording and have it transcribed and dispatched in one request | **built** |
 | The agent roster is used as recognition vocabulary, so names transcribe correctly | **built** |
 | A real-time audio room where the operator hears agents and talks over them | **partly built** — LiveKit access tokens are real and verified; nothing publishes audio into the room yet |
@@ -102,15 +102,17 @@ behind the client is. A slow reader on a busy room can still accumulate
 without limit. In the original history this was measured at 52.6MB
 buffered on one subscriber.
 
-**2. The speech clip cache has no size bound at all.** Every synthesized
-clip is written to `SPEECH_CACHE_DIR` and nothing ever removes one. There
-is no `SPEECH_CACHE_MAX_BYTES` setting and no sweep: the directory grows
-for the life of the deployment, one file per distinct utterance per voice.
-The content-addressing is real and the cache hits work; the cost does not
-stop. Four rounds of the original history were spent getting the eviction
-right, and none of that work is in this tree yet.
+**2. The speech clip cache had no size bound at all.** ~~Every
+synthesized clip is written to `SPEECH_CACHE_DIR` and nothing ever removes
+one.~~ **Closed.** `SPEECH_CACHE_MAX_BYTES` and the eviction sweep are in
+the tree now, with the four rounds' worth of rules the original history
+paid for: only what the sweep controls counts against the budget, the
+exemption is keyed on the name just written rather than on recency,
+abandoned temps are reclaimed in their own loop rather than rationed, ties
+in mtime break by name, and a clip larger than the whole ceiling is
+accepted and reported rather than chased.
 
-Both are in `laststate.md` as open items.
+The first is still open and is in `laststate.md`.
 
 ## What "done" would mean
 

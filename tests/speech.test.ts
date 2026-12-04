@@ -213,3 +213,370 @@ test('a room turn publishes turn.speech after the text, and carries the clip in 
     'text is published before audio, so a streaming client renders the reply immediately',
   );
 });
+
+/* eslint-disable @typescript-eslint/no-require-imports */
+/**
+ * A speech service whose cache ceiling this test chooses.
+ *
+ * `env` captures the setting at import time, so the module graph is
+ * re-required. The provider registry is re-registered against the fresh
+ * module, because a provider registered in the original graph is invisible
+ * to this one — a test that forgets that passes while synthesizing
+ * nothing.
+ */
+function freshSpeech(overrides: Record<string, string | undefined>): {
+  service: { speechService: { synthesize: (t: string, v?: string) => Promise<{ id: string; cached: boolean }>; read: (i: string, f: string) => Promise<Buffer> } };
+  restore: () => void;
+} {
+  const previous: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(overrides)) {
+    previous[key] = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+
+  const paths = [
+    '../src/config/env',
+    '../src/speech/speech.registry',
+    '../src/speech/speech.service',
+    '../src/speech/adapters/openai.speech',
+  ];
+  for (const p of paths) delete require.cache[require.resolve(p)];
+
+  const registry = require('../src/speech/speech.registry');
+  const { OpenAISpeechProvider: Provider } = require('../src/speech/adapters/openai.speech');
+  registry.speechRegistry.register(new Provider());
+  const service = require('../src/speech/speech.service');
+
+  return {
+    service,
+    restore: () => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      for (const p of paths) delete require.cache[require.resolve(p)];
+    },
+  };
+}
+/* eslint-enable @typescript-eslint/no-require-imports */
+
+/** Silences the sweep's own log lines. */
+function silenceLogs(): { restore: () => void } {
+  const log = console.log;
+  const warn = console.warn;
+  console.log = (): void => undefined;
+  console.warn = (): void => undefined;
+  return {
+    restore: () => {
+      console.log = log;
+      console.warn = warn;
+    },
+  };
+}
+
+test('the clip cache is bounded, and the clip just written survives it', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-sweep-'));
+  const quiet = silenceLogs();
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    // Size one clip first, so the ceiling is derived from something
+    // measured rather than guessed. A cap test whose input never reaches
+    // the cap passes whether or not the cap exists.
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+    const sized = await fresh.service.speechService.synthesize('ölçüm', 'alloy');
+    const clipBytes = (await fs.stat(path.join(dir, `${sized.id}.mp3`))).size;
+    assert.ok(clipBytes > 0);
+    fresh.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(dir, { recursive: true });
+
+    // Three clips' worth of room, then write ten distinct clips.
+    const ceiling = clipBytes * 3;
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: String(ceiling) });
+
+    let last = '';
+    for (let i = 0; i < 10; i++) {
+      const clip = await fresh.service.speechService.synthesize(`replik ${i}`, 'alloy');
+      assert.equal(clip.cached, false, 'each line must be a distinct clip, not a cache hit');
+      last = clip.id;
+    }
+
+    const onDisk = await fs.readdir(dir);
+    const bytes = (
+      await Promise.all(onDisk.map((n) => fs.stat(path.join(dir, n)).then((s) => s.size)))
+    ).reduce((a, b) => a + b, 0);
+
+    assert.ok(
+      bytes <= ceiling,
+      `${bytes} bytes on disk against a ${ceiling}-byte ceiling ` +
+        `(${(bytes / ceiling).toFixed(2)}x) after 10 writes`,
+    );
+    // And something was actually evicted: ten clips did not fit in three.
+    assert.ok(onDisk.length < 10, `nothing was evicted: ${onDisk.join(', ')}`);
+
+    // The clip the caller was just handed a URL for must still resolve.
+    await assert.doesNotReject(() => fresh!.service.speechService.read(last, 'mp3'));
+  } finally {
+    fresh?.restore();
+    quiet.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('clips written in the same millisecond evict in a deterministic order', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-ties-'));
+  const quiet = silenceLogs();
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+    const sized = await fresh.service.speechService.synthesize('ölçüm', 'alloy');
+    const clipBytes = (await fs.stat(path.join(dir, `${sized.id}.mp3`))).size;
+    fresh.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(dir, { recursive: true });
+
+    // Consecutive writes share an mtime, and `Array.sort` is stable, so
+    // without a tie-break the eviction order inside a tie group is
+    // whatever `readdir` returned. A four-agent dispatch is exactly such
+    // a burst, so "oldest first" was arbitrary precisely when it was
+    // being relied on.
+    //
+    // The DISAGREEMENT has to be manufactured. `readdir` on this
+    // filesystem returns entries already sorted — checked directly with
+    // eight random names — so a stable sort with no tie-break already
+    // produces name order and the two implementations cannot differ
+    // through a real directory. Creating the files in reverse order does
+    // not help either, because the enumeration is not creation order.
+    // So the stub supplies the one thing the filesystem will not.
+    const names = ['a', 'b', 'c', 'd', 'e'].map((c) => `${c.repeat(40)}.mp3`);
+    const same = new Date(1800000000000);
+    for (const name of names) {
+      await fs.writeFile(path.join(dir, name), Buffer.alloc(clipBytes, 1));
+      await fs.utimes(path.join(dir, name), same, same);
+    }
+    const mtimes = new Set<number>();
+    for (const name of names) mtimes.add((await fs.stat(path.join(dir, name))).mtimeMs);
+    assert.equal(mtimes.size, 1, 'the fixture must actually produce a tie');
+
+    const realReaddir = fs.readdir;
+    let reversed: string[] = [];
+    (fs as { readdir: typeof fs.readdir }).readdir = (async (t: string, ...rest: unknown[]) => {
+      const out = await (realReaddir as (t: string, ...r: unknown[]) => Promise<unknown[]>)(
+        t,
+        ...rest,
+      );
+      if (path.resolve(String(t)) !== path.resolve(dir)) return out;
+      reversed = out.map(String).reverse();
+      return reversed;
+    }) as typeof fs.readdir;
+
+    try {
+      fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: String(clipBytes * 3) });
+      await fresh.service.speechService.synthesize('yeni', 'alloy');
+    } finally {
+      (fs as { readdir: typeof fs.readdir }).readdir = realReaddir;
+    }
+
+    assert.notDeepEqual(
+      reversed,
+      [...reversed].sort(),
+      'the sweep was handed an already-sorted enumeration; nothing is being tested',
+    );
+
+    const left = (await fs.readdir(dir)).filter((n) => names.includes(n)).sort();
+    assert.ok(left.length < names.length, `nothing was evicted: ${left.join(', ')}`);
+    assert.ok(left.length > 0, 'the cache was wiped rather than trimmed');
+    // The property, not an arithmetic coincidence: inside a tie group the
+    // survivors are the lexicographic TAIL, whatever order the sweep was
+    // handed. How many survive is not the claim.
+    assert.deepEqual(
+      left,
+      names.slice(names.length - left.length),
+      `eviction among tied mtimes was not deterministic: kept ${left.join(', ')}`,
+    );
+  } finally {
+    fresh?.restore();
+    quiet.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an abandoned temp is reclaimed even when the ceiling cannot be reached', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-free-'));
+  const quiet = silenceLogs();
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+    const sized = await fresh.service.speechService.synthesize('ölçüm', 'alloy');
+    const clipBytes = (await fs.stat(path.join(dir, `${sized.id}.mp3`))).size;
+    fresh.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(dir, { recursive: true });
+
+    // A temp costs nobody a re-synthesis, so it goes whatever the budget
+    // says — and nothing else in this process ever reclaims one, so a
+    // sweep that skips them leaks permanently.
+    //
+    // The ceiling here is BELOW one clip, so the budget can never be
+    // satisfied: a single loop rationing both classes would do nothing
+    // at all here, which is what makes this fixture discriminate.
+    const temps: string[] = [];
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    for (let i = 0; i < 5; i++) {
+      const name = `${'a'.repeat(40)}.mp3.${i}.orphan.tmp`;
+      temps.push(name);
+      await fs.writeFile(path.join(dir, name), Buffer.alloc(clipBytes, 7));
+      await fs.utimes(path.join(dir, name), old, old);
+    }
+
+    // The ceiling has to be REACHABLE part-way through the temps, or the
+    // fixture cannot tell the two implementations apart.
+    //
+    // The first version used a ceiling below one clip, so a single
+    // budgeted loop would never be satisfied and would evict every temp
+    // anyway — green either way. With room for three clips and five
+    // temps on disk, a shared budget stops after three temps and leaves
+    // two behind; separate loops take all five, because a temp costs
+    // nobody a re-synthesis and is not the budget's business.
+    fresh = freshSpeech({
+      SPEECH_CACHE_DIR: dir,
+      SPEECH_CACHE_MAX_BYTES: String(clipBytes * 3),
+    });
+    const clip = await fresh.service.speechService.synthesize('büyük', 'alloy');
+
+    const left = await fs.readdir(dir);
+    assert.deepEqual(
+      left.filter((n) => temps.includes(n)),
+      [],
+      `abandoned temps survived a sweep that could not reach the ceiling: ${left.join(', ')}`,
+    );
+    await assert.doesNotReject(() => fresh!.service.speechService.read(clip.id, 'mp3'));
+  } finally {
+    fresh?.restore();
+    quiet.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a temp far in the future is reclaimable; one slightly ahead is left alone', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-skew-'));
+  const quiet = silenceLogs();
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+    const sized = await fresh.service.speechService.synthesize('ölçüm', 'alloy');
+    const clipBytes = (await fs.stat(path.join(dir, `${sized.id}.mp3`))).size;
+    fresh.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(dir, { recursive: true });
+
+    // Both directions, because each one is a defect in turn. Treating a
+    // negative age as "not abandoned" makes a future-dated temp
+    // permanent; `Math.abs` on the age makes a LIVE temp from a host two
+    // minutes ahead instantly reclaimable, so the sweep deletes it
+    // mid-rename and the caller holds a URL that 404s. The tolerances
+    // are asymmetric, so this asserts one of each.
+    const farAhead = new Date(Date.now() + 25 * 60 * 60 * 1000);
+    const stale = `${'c'.repeat(40)}.mp3.777.far-ahead.tmp`;
+    await fs.writeFile(path.join(dir, stale), Buffer.alloc(clipBytes * 4, 4));
+    await fs.utimes(path.join(dir, stale), farAhead, farAhead);
+
+    const slightlyAhead = new Date(Date.now() + 2 * 60 * 1000);
+    const live = `${'d'.repeat(40)}.mp3.778.skewed-live.tmp`;
+    await fs.writeFile(path.join(dir, live), Buffer.alloc(clipBytes * 4, 5));
+    await fs.utimes(path.join(dir, live), slightlyAhead, slightlyAhead);
+
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: String(clipBytes * 2) });
+    await fresh.service.speechService.synthesize('bir', 'alloy');
+
+    const left = await fs.readdir(dir);
+    assert.ok(!left.includes(stale), `a temp a day ahead must be reclaimed: ${left.join(', ')}`);
+    assert.ok(
+      left.includes(live),
+      `a temp two minutes ahead may still be in flight: ${left.join(', ')}`,
+    );
+  } finally {
+    fresh?.restore();
+    quiet.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the exemption protects the clip just written, not whatever is newest', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tm-pin-'));
+  const quiet = silenceLogs();
+  let fresh: ReturnType<typeof freshSpeech> | undefined;
+
+  try {
+    fresh = freshSpeech({ SPEECH_CACHE_DIR: dir, SPEECH_CACHE_MAX_BYTES: '0' });
+    const sized = await fresh.service.speechService.synthesize('ölçüm', 'alloy');
+    const clipBytes = (await fs.stat(path.join(dir, `${sized.id}.mp3`))).size;
+    fresh.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(dir, { recursive: true });
+
+    // "Don't evict the newest entry" and "don't evict the clip we just
+    // wrote" look equivalent and are not.
+    //
+    // There is one `await` between this writer's `rename` and its sweep,
+    // and a second writer can create a temp in that window — which is
+    // then the newest ENTRY. A recency-keyed exemption is spent on that
+    // temp, and the clip whose URL the caller is holding becomes
+    // evictable. Measured in the original history: the URL returned by
+    // `synthesize` 404'd immediately.
+    //
+    // The first version of this test could not see it, because a plain
+    // sequence of writes makes the just-written clip the newest entry
+    // too. The interloper is injected here, from the `rename` the write
+    // performs, which is exactly where the real race lives. And the
+    // ceiling is below one clip, so a wrongly-keyed exemption does not
+    // merely reorder the eviction — it evicts everything.
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    for (const c of ['a', 'b', 'c']) {
+      const name = `${c.repeat(40)}.mp3`;
+      await fs.writeFile(path.join(dir, name), Buffer.alloc(clipBytes, 1));
+      await fs.utimes(path.join(dir, name), old, old);
+    }
+
+    const realRename = fs.rename;
+    let interloper = '';
+    (fs as { rename: typeof fs.rename }).rename = async (from, to) => {
+      const out = await realRename(from, to);
+      if (!interloper) {
+        // A second writer's temp, newer than the clip just renamed.
+        interloper = path.join(dir, `${'e'.repeat(40)}.mp3.999.other-writer.tmp`);
+        await fs.writeFile(interloper, Buffer.alloc(16, 9));
+        const ahead = new Date(Date.now() + 5000);
+        await fs.utimes(interloper, ahead, ahead);
+      }
+      return out;
+    };
+
+    let clip: { id: string } | undefined;
+    try {
+      fresh = freshSpeech({
+        SPEECH_CACHE_DIR: dir,
+        SPEECH_CACHE_MAX_BYTES: String(Math.floor(clipBytes / 2)),
+      });
+      clip = await fresh.service.speechService.synthesize('benim replik', 'alloy');
+    } finally {
+      (fs as { rename: typeof fs.rename }).rename = realRename;
+    }
+
+    assert.ok(interloper, 'the fixture must have created the interloping temp');
+    // The whole claim: the URL the caller was just handed still resolves.
+    await assert.doesNotReject(
+      () => fresh!.service.speechService.read(clip!.id, 'mp3'),
+      'the clip this caller was handed a URL for was evicted by its own write',
+    );
+  } finally {
+    fresh?.restore();
+    quiet.restore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

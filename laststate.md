@@ -79,9 +79,9 @@ Roughly fifteen entries, in rough order of value:
 - `readCappedDetail` returning the empty string for any error body over its limit — a correct
   ceiling and a useless function.
 - Unbounded `Promise.all` fan-out over directory listings.
-- **The speech clip cache has no bound at all** — no `SPEECH_CACHE_MAX_BYTES`, no sweep,
-  nothing ever deletes a clip. Found while auditing this project's own capability document
-  against the code, which is also where the next item came from.
+- ~~The speech clip cache has no bound at all~~ — **closed**, with the eviction rules the
+  original history spent four rounds on. What remains of that entry: nothing deletes the clips
+  of a DELETED project, because `deleteProjectSpeech` does not exist in this tree yet.
 - **The SSE stream has backpressure handling but no ceiling.** Deltas are dropped while the
   socket is stalled, which is sound; non-delta events are written regardless, and
   `res.writableLength` is never checked. Measured at 52.6MB on one subscriber in the original

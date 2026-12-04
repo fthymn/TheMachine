@@ -179,10 +179,135 @@ export class SpeechService {
       const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
       await fs.writeFile(temp, audio);
       await fs.rename(temp, target);
+      // Swept after the rename, and told which name was just written, so
+      // the clip this caller is about to be handed a URL for is the one
+      // entry the sweep will not evict.
+      await this.sweepCache(path.basename(target));
     } catch (err) {
       // A failed cache write must not fail the synthesis that produced it.
       console.warn(
         `[Speech] cache write failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /**
+   * Evicts old clips until the cache is within its ceiling.
+   *
+   * Four rounds of review went into the shape of this method in this
+   * project's earlier history, and every one of them found a defect in
+   * the previous round's version. The reasoning is recorded here because
+   * each rule below exists in place of a measured failure.
+   *
+   * **What counts toward the total, and what may be deleted, are two
+   * different sets.** Every entry counts toward the REPORTED total,
+   * because every entry is on the disk. But the eviction budget is the
+   * ceiling applied only to the bytes this sweep CONTROLS: the clips it
+   * may delete, plus the one clip it refuses to delete because a caller
+   * was just handed its URL. Counting an entry the sweep cannot remove —
+   * a live temp, a file another process put here, a subdirectory —
+   * against the budget made the sweep evict every real clip on every
+   * write and still miss the ceiling.
+   *
+   * **The exemption is keyed on identity, not on recency.** "Don't evict
+   * the newest entry" looks equivalent to "don't evict the clip we just
+   * wrote" and is not: a second writer's temp file created between this
+   * writer's `rename` and this call — one `await` apart — is the newest
+   * entry, so the exemption would be spent on a temp and the clip the
+   * caller is holding would be evictable. Its URL then 404s immediately.
+   *
+   * **Free entries and rationed entries get separate loops.** An
+   * abandoned temp costs nobody anything to delete; a cached clip costs
+   * one re-synthesis. A single budget over both eventually rations the
+   * free one for the wrong reason — and a guard that skipped the whole
+   * eviction when the budget could not be met took the garbage
+   * collection with it, leaving the cache unbounded.
+   *
+   * **A clip larger than the whole ceiling is accepted, not chased.** It
+   * cannot be evicted while a caller holds its URL, so the other clips
+   * are evicted and the overshoot is reported. That is self-limiting: the
+   * next write evicts the previous one, so the directory stays near two
+   * clips rather than growing.
+   */
+  private async sweepCache(justWritten?: string): Promise<void> {
+    const ceiling = env.speech.cacheMaxBytes;
+    if (ceiling <= 0) return; // eviction disabled by configuration
+
+    let entries: string[];
+    try {
+      entries = await fs.readdir(env.speech.cacheDir);
+    } catch {
+      return; // no cache directory is nothing to sweep
+    }
+
+    const files = (
+      await Promise.all(
+        entries.map(async (name) => {
+          const full = path.join(env.speech.cacheDir, name);
+          try {
+            const info = await fs.lstat(full);
+            // Only regular files. `fs.rm` without `recursive` throws
+            // ERR_FS_EISDIR on a directory, and a FIFO or a socket is
+            // not ours to touch.
+            if (!info.isFile()) return null;
+            return { name, full, bytes: info.size, mtime: info.mtimeMs };
+          } catch {
+            return null; // vanished between readdir and lstat
+          }
+        }),
+      )
+    ).filter((f): f is NonNullable<typeof f> => f !== null);
+
+    const total = files.reduce((sum, f) => sum + f.bytes, 0);
+    if (total <= ceiling) return;
+
+    const reclaimable = files
+      .filter((f) => (isClipFile(f.name) && f.name !== justWritten) || isAbandonedTemp(f))
+      // Oldest first, with a deterministic tie-break. Consecutive writes
+      // share an mtime — measured, one distinct value in ten — and
+      // `Array.sort` is stable, so without the tie-break the order
+      // inside a tie group was whatever `readdir` happened to return.
+      .sort((a, b) => a.mtime - b.mtime || a.name.localeCompare(b.name));
+
+    const pinned = files.find((f) => f.name === justWritten && isClipFile(f.name));
+    let controlled = reclaimable.reduce((sum, f) => sum + f.bytes, 0) + (pinned?.bytes ?? 0);
+    let removed = 0;
+
+    const free = reclaimable.filter((f) => !isClipFile(f.name));
+    const clips = reclaimable.filter((f) => isClipFile(f.name));
+
+    const evict = async (file: { full: string; bytes: number }): Promise<void> => {
+      try {
+        // `force`, because a file that vanished on its own must not throw
+        // here: its bytes would stay counted and the loop would evict an
+        // extra live clip to make up the difference.
+        await fs.rm(file.full, { force: true });
+        controlled -= file.bytes;
+        removed += file.bytes;
+      } catch {
+        // Its bytes stay counted, so the loop keeps going rather than
+        // reporting more freed than it freed.
+      }
+    };
+
+    for (const file of free) await evict(file);
+    for (const file of clips) {
+      if (controlled <= ceiling) break;
+      await evict(file);
+    }
+
+    if (removed > 0) {
+      console.log(
+        `[Speech] cache swept: ${removed} byte(s) freed, ${total - removed} remaining ` +
+          `against a ${ceiling}-byte ceiling`,
+      );
+    }
+    if (controlled > ceiling) {
+      console.warn(
+        `[Speech] one clip (${pinned?.bytes ?? 0} bytes) is larger than the entire ` +
+          `${ceiling}-byte ceiling, so the cache is down to that clip and the ceiling ` +
+          'cannot be honoured while a caller holds its URL. Raise SPEECH_CACHE_MAX_BYTES ' +
+          'or lower SPEECH_MAX_CHARS.',
       );
     }
   }
@@ -219,4 +344,38 @@ function clipId(input: {
     .update(JSON.stringify(input), 'utf-8')
     .digest('hex')
     .slice(0, 32);
+}
+
+/** A finished clip: `<hex id>.<format>`, one dot, nothing else. */
+function isClipFile(name: string): boolean {
+  return /^[a-f0-9]{16,64}\.(mp3|wav|opus)$/.test(name);
+}
+
+const TEMP_ABANDONED_AFTER_MS = 60_000;
+const TEMP_CLOCK_SKEW_TOLERANCE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether a temp file is debris rather than a write in progress.
+ *
+ * The tolerances are ASYMMETRIC on purpose, and the asymmetry is the
+ * whole point of this function.
+ *
+ * A temp older than a minute is debris: no synthesis takes that long, and
+ * the provider timeout is well under it. In the other direction a temp
+ * dated in the FUTURE — a clock-skewed host writing to a shared volume,
+ * which is the deployment this cache is for — must not be treated as
+ * debris just because its age is negative, or the sweep deletes a file a
+ * concurrent writer is about to rename and the caller holds a URL that
+ * 404s. But neither can it be permanent, or the cache leaks.
+ *
+ * So: a minute in the past, a day in the future. A temp a day ahead is
+ * not plausibly in flight; a temp two minutes ahead might be. Using
+ * `Math.abs` on the age collapses the two and makes a live skewed write
+ * instantly reclaimable, which is the mirror defect.
+ */
+function isAbandonedTemp(file: { name: string; mtime: number }): boolean {
+  if (!file.name.endsWith('.tmp')) return false;
+  const age = Date.now() - file.mtime;
+  if (age > TEMP_ABANDONED_AFTER_MS) return true;
+  return -age > TEMP_CLOCK_SKEW_TOLERANCE_MS;
 }

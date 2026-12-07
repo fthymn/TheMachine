@@ -48,9 +48,53 @@ never known.
 |---|---|---|
 | `install` | `npm install` | Nothing has ever installed. **Commit `package-lock.json`** — it is the single most valuable artifact the runner can produce. |
 | `typecheck` | add `"types": ["node"]` to `tsconfig.json`, then `npx tsc --noEmit` | Currently several hundred environmental errors hide the real ones, and `noImplicitAny` silently passes ~57 implicitly-`any` callbacks. |
-| `test` | `npm test` | 314 tests pass without dependencies. Running them WITH `express` and `@types/node` present is new information. |
-| `boot` | `.env` with `API_TOKEN` + one provider key, then `npm run dev` | The Express listener has never started. `app.ts` and `server.ts` have no runtime coverage at all. |
+| `test` | `npm test` | 334 tests pass without dependencies. Running them WITH `express` and `@types/node` present is new information. |
+| `boot` | `.env` with `API_TOKEN` + one provider key, then `npm start` | The Express listener has never started. `app.ts` and `server.ts` have no runtime coverage at all. |
+| `ui` | open `http://localhost:3000/` in a browser | See below. The console has been driven against a fake API but never against this server. |
 | `request` | `GET /api/health`, `GET /api/runtimes`, create a project, assign a team, post into the room | No provider has ever been called. |
+
+### Why `npm install` is the runner's job and not mine
+
+For the record, since this was mis-diagnosed for most of the project's life. The
+registry is not merely unreachable from my environment: `registry.npmjs.org` sits in
+that environment's `no_proxy` list, so npm bypasses the egress proxy and fails DNS,
+which looks like a network fault. Forcing it through the proxy gets the real answer —
+`403 (agent proxy: no rule or network setting allows this host)`. It is a policy
+denial, not a flake, and routing around it is not something I will do. So no amount of
+retrying from my side will ever produce a `node_modules`.
+
+One consequence worth knowing before you read the test count: **the suite has never
+imported `express`**. It cannot — the package is not installable here. Tests that
+concern `app.ts` therefore assert on its *source text* (middleware order, the
+configured body limit) rather than on a running server. That is a real guard against
+the defect it was written for, and it is not the same thing as a request having been
+served. Treat `boot` and `request` as genuinely unknown.
+
+### What "the UI works" means, concretely
+
+`npm start` runs `prestart` (which compiles) and then one process. There is no second
+port, no bundler and no build step for the page; the server serves `web/` as static
+files. Open the root URL and you should get, in order:
+
+1. **A token box.** The page is served *before* authentication deliberately — it is where
+   the token is typed. Paste the `API_TOKEN` from `.env`. If you get a 401 on the page
+   itself rather than the box, `express.static` has ended up behind `requireAuth`.
+2. **A status bar** showing the version, which providers are ready, and the agent count.
+   If it says the providers are ready, `GET /api/health` and `GET /api/runtimes` have
+   both worked — that alone is further than this project has ever got.
+3. **A project picker**, then a **team picker**.
+4. **A transcript.** Post a message. What to watch for, in the order it should happen:
+   your message appears, the status bar names whoever has the floor, and that agent's
+   turn streams in token by token under a coloured rule.
+
+The failure that matters most is the quiet one: **a turn that fails must say so.** A
+failed turn produces no `RoomMessage`, so there is nothing for the transcript to
+render and an earlier version of the page simply dropped it — the agent appeared to
+think forever. If you see a turn start and then nothing, say so in the report even if
+no error appears anywhere; that is a real defect and not you misreading the screen.
+
+If the page renders but shows the literal text `[object HTMLElement]`, do not debug it —
+just report that string. It has a known cause.
 
 ## The shape of `error.md`
 

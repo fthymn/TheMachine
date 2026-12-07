@@ -1,6 +1,6 @@
-# Last state — 2026-12-04
+# Last state — 2026-12-08
 
-Written at commit `9a67b7a`. For what the project *is*, see `docs/PROJECT.md`; for what it is
+Written at commit `58e2be2`. For what the project *is*, see `docs/PROJECT.md`; for what it is
 *meant to do*, see `docs/CAPABILITIES.md`. This file is only: where it stands right now, and
 what the next person should do.
 
@@ -9,13 +9,14 @@ what the next person should do.
 | | |
 |---|---|
 | Branch | `recovered` on `fthymn/TheMachine` |
-| Commits | 26 |
-| Tracked files | 108 |
-| Tests | **314, all passing** (`node:test`, no services, no credentials) |
+| Commits | 36 |
+| Tracked files | 120 |
+| Tests | **334, all passing** (`node:test`, no services, no credentials) |
 | Working copy | a cloud container — **not durable**, see below |
 
 ```bash
 npm test     # builds, then runs dist/tests/**/*.test.js
+npm start    # compiles, then serves the API and the operator console on one port
 ```
 
 ## Read this first: the repository was lost once
@@ -98,12 +99,24 @@ Roughly fifteen entries, in rough order of value:
 
 ## What has never been verified, and cannot be here
 
-The npm registry is unreachable from this build environment — `registry.npmjs.org` does not
-resolve even through the proxy, while GitHub works. So:
+The npm registry is blocked for this build environment. The diagnosis was wrong for most of
+this project's life and is worth stating precisely, because it changes who can fix it:
+`registry.npmjs.org` is listed in the environment's `no_proxy`, so npm bypasses the egress
+proxy and fails DNS, which presents as a network fault. Forced through the proxy, the real
+answer appears — `403 (agent proxy: no rule or network setting allows this host)`. A policy
+denial, not a flake. No retry from this side will ever change it, and routing around a policy
+denial is not on the table. GitHub is allowed, which is why every commit is pushed. So:
 
 - **The Express listener has never started.** `express`, `cors`, `dotenv` and `@types/node`
   have never been installed. The suite passes because it runs against compiled output with
-  request/response doubles; nothing has bound a port.
+  request/response doubles; nothing has bound a port. Said plainly: **the suite has never
+  imported `express`**, so the tests that concern `app.ts` assert on its source text —
+  middleware order, the configured body limit — and not on a served request. Those are real
+  guards against the defects they were written for, and they are not evidence that it runs.
+- **The operator console has never met this server.** `web/` is driven and screenshotted
+  against a fake API — token gate, project and team pickers, streaming turns, audio playback,
+  visible failures, no horizontal overflow at 390px, clean console. Every byte it has ever
+  received came from a stub. `docs/HANDOFF.md` says what to look for on the first real boot.
 - **`tsc` has never run with dependencies present.** It currently reports several hundred
   "Cannot find module 'express'" / "Cannot find name 'process'" errors, all environmental.
   The first clean typecheck will be the first real one — expect genuine errors on it.
@@ -126,8 +139,9 @@ one thing this project has never had: evidence that it runs.
    `"types": ["node"]` to `tsconfig.json`, and run `tsc`. Bring back whatever real type errors
    appear — that is the single highest-value thing anyone can do for this project right now.
 2. **Start it and talk to it.** `.env` needs `API_TOKEN` and at least one provider key; then
-   `npm run dev`, `GET /api/health`, `GET /api/runtimes`, create a project, assign a team, post
-   into the room.
+   `npm start` and open `http://localhost:3000/`. The console will walk you through the rest:
+   token, project, team, then post into the room and watch the floor move. `docs/HANDOFF.md`
+   describes what each stage should look like and which failure is the quiet one.
 3. **Decide what `main` should be.** `recovered` is the real history; `main` is a placeholder.
    Either make `recovered` the default branch or merge it with `--allow-unrelated-histories`.
 

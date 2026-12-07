@@ -9,7 +9,8 @@
     "start": "node dist/src/server.js",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && TOOL_TIMEOUT_MS=1500 node --test --no-warnings \"dist/tests/**/*.test.js\"",
-    "test:watch": "tsc --watch & node --test --watch --no-warnings \"dist/tests/**/*.test.js\""
+    "test:watch": "tsc --watch & node --test --watch --no-warnings \"dist/tests/**/*.test.js\"",
+    "prestart": "npm run build"
   },
   "engines": {
     "node": ">=22.5.0"

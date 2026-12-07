@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>The Machine</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <!--
+      The operator console.
+
+      The layout is the system's own transcript grammar: a speaker label
+      in column zero, its content indented under it. That is not a
+      stylistic choice — it is how `src/utils/transcript.ts` renders the
+      room for the agents themselves, and the rule that makes a forged
+      speaker line impossible. Showing the operator the same shape the
+      agents see means there is one grammar in the system, not two.
+    -->
+    <header class="bar">
+      <h1 class="bar__name">the machine</h1>
+      <div class="bar__facts" id="facts" aria-live="polite"></div>
+      <div class="bar__floor" id="floor"></div>
+    </header>
+
+    <main id="main">
+      <!-- Everything below is rendered by app.js; this is the no-script
+           and pre-boot state, which should say something useful. -->
+      <section class="panel">
+        <p class="panel__lead">Starting.</p>
+        <p class="panel__note">
+          If this message stays, the page loaded but its script did not.
+          Check the browser console.
+        </p>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

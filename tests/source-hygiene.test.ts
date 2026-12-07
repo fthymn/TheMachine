@@ -34,7 +34,10 @@ function sources(dir: string): string[] {
   return out;
 }
 
-const scanned = ['src', 'tests'].flatMap((dir) => sources(path.join(ROOT, dir)));
+// `web` too: the console's files are source, and a raw separator in a
+// regex literal there breaks the page at load with no server-side sign
+// of it at all.
+const scanned = ['src', 'tests', 'web'].flatMap((dir) => sources(path.join(ROOT, dir)));
 
 test('no source file contains a raw line separator', () => {
   // These three are LineTerminators to the ECMAScript grammar, which

@@ -258,6 +258,25 @@ export const env = {
   },
 
   /** Model Context Protocol servers. */
+  http: {
+    /**
+     * Ceiling on a JSON request body, in bytes.
+     *
+     * A setting rather than a literal, because a bound written in two
+     * places with one copy hardcoded has caused three separate defects
+     * in this project: raising the setting moved nothing, since the
+     * refusal came from express at the old number.
+     */
+    jsonMaxBytes: int('HTTP_JSON_MAX_BYTES', 1024 * 1024, 1),
+    /**
+     * Folder served as the web UI, or '' to serve none.
+     *
+     * The UI is static files with no build step, so the server is the
+     * only thing that has to be running: `npm start` brings up the API
+     * and the interface on one port.
+     */
+    webDir: str('HTTP_WEB_DIR', './web'),
+  },
   stream: {
     /**
      * Ceiling on one SSE subscriber's unflushed write buffer, in bytes.
